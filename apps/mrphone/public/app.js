@@ -1240,10 +1240,10 @@ async function unlockAudio() {
 
 // Aktive Geräte: im Freisprech-Modus das Profil (leer = Systemstandard), sonst die normale Auswahl.
 function activeMic() {
-  return speakerMode ? audioCfg.spkMicrophone : audioCfg.microphone;
+  return resolveDevice(speakerMode ? 'spkMicrophone' : 'microphone');
 }
 function activeSpeaker() {
-  return speakerMode ? audioCfg.spkSpeaker : audioCfg.speaker;
+  return resolveDevice(speakerMode ? 'spkSpeaker' : 'speaker');
 }
 
 // Ausgabegeräte zuordnen. Fehlt das eingestellte Gerät, nimmt Windows den Systemstandard – das steht dann
@@ -1257,7 +1257,7 @@ let sinkRetry = null; // Nachsehen, solange ein eingestelltes Gerät fehlt
 let sinkRetryUntil = 0;
 async function applySinks({ force = false } = {}) {
   if (!audio) return;
-  const sinks = [['Gespräch', audio.ctx, activeSpeaker()], ['Klingeln', audio.ringCtx, audioCfg.ringer]];
+  const sinks = [['Gespräch', audio.ctx, activeSpeaker()], ['Klingeln', audio.ringCtx, resolveDevice('ringer')]];
   for (const [role, ctx, name] of sinks) {
     if (!ctx.setSinkId) continue;
     const dev = findDevice('audiooutput', name);
@@ -1915,38 +1915,100 @@ function setSettingsTab(id) {
   for (const p of document.querySelectorAll('.spanel')) p.hidden = p.dataset.stab !== id;
 }
 
-async function openSettings(tab) {
-  if (tab) setSettingsTab(tab);
-  await refreshDevices();
-  const fill = (select, kind, name) => {
+// Merkliste je Rolle: gewaehlte Geraete in Rangfolge, z. B. Buero- vor Homeoffice-Headset; '' = Systemstandard.
+// Benutzt wird das erste angeschlossene - so wechselt die App beim Umstecken des Docks von selbst.
+const DEVICE_ROLES = { microphone: 'audioinput', speaker: 'audiooutput', ringer: 'audiooutput', spkMicrophone: 'audioinput', spkSpeaker: 'audiooutput' };
+const DEVICE_SELECTS = { micSelect: 'microphone', speakerSelect: 'speaker', ringerSelect: 'ringer', spkMicSelect: 'spkMicrophone', spkSpeakerSelect: 'spkSpeaker' };
+const MAX_REMEMBERED = 8;
+
+function devicePriority(role) {
+  const list = audioCfg.priority && audioCfg.priority[role];
+  return Array.isArray(list) && list.length ? list : [audioCfg[role] || '']; // bisher: nur ein Geraet
+}
+
+function isConnected(role, name) {
+  return !name || !!findDevice(DEVICE_ROLES[role], name);
+}
+
+// Ist keins der gemerkten Geraete da, bleibt es beim erstgereihten: applySinks meldet es dann als fehlend und
+// sieht regelmaessig nach, statt still auf den Systemstandard zu gehen.
+function resolveDevice(role) {
+  const list = devicePriority(role);
+  const hit = list.find((name) => isConnected(role, name));
+  return hit !== undefined ? hit : list[0];
+}
+
+// Die Wahl gilt gegenueber den jetzt angeschlossenen Geraeten: Sie rueckt vor das bisher benutzte, bleibt aber
+// hinter gemerkten Geraeten, die gerade fehlen (zu Hause gewaehlt -> das Buero-Headset behaelt im Buero Vorrang).
+function chooseDevice(role, name) {
+  // auch Linphone-Altnamen ohne "(vid:pid)" desselben Geraets ersetzen
+  const list = devicePriority(role).filter((n) => n !== name && !(n && name.startsWith(n)));
+  const at = list.findIndex((n) => isConnected(role, n));
+  list.splice(at < 0 ? list.length : at, 0, name);
+  while (list.length > MAX_REMEMBERED) {
+    // das am niedrigsten eingestufte Geraet faellt raus (nie die neue Wahl oder der Systemstandard)
+    let drop = list.length - 1;
+    while (drop > 0 && (list[drop] === name || !list[drop])) drop--;
+    list.splice(drop, 1);
+  }
+  audioCfg = { ...audioCfg, [role]: name, priority: { ...audioCfg.priority, [role]: list } };
+}
+
+function fillDeviceSelects() {
+  for (const [selectId, role] of Object.entries(DEVICE_SELECTS)) {
+    const select = $(selectId);
+    const kind = DEVICE_ROLES[role];
+    const current = resolveDevice(role);
     select.innerHTML = '';
     select.append(new Option('Systemstandard', ''));
     for (const d of devices.filter((x) => x.kind === kind)) select.append(new Option(d.label, d.label));
-    const current = findDevice(kind, name);
-    if (name && !current) select.append(new Option(`${name} (nicht angeschlossen)`, name));
-    select.value = current ? current.label : name;
-  };
-  fill($('micSelect'), 'audioinput', audioCfg.microphone);
-  fill($('speakerSelect'), 'audiooutput', audioCfg.speaker);
-  fill($('ringerSelect'), 'audiooutput', audioCfg.ringer);
-  fill($('spkMicSelect'), 'audioinput', audioCfg.spkMicrophone);
-  fill($('spkSpeakerSelect'), 'audiooutput', audioCfg.spkSpeaker);
+    const dev = findDevice(kind, current);
+    select.value = dev ? dev.label : '';
+    // Gemerkte Ausweichgeraete zeigen, damit klar ist, wohin die App von selbst wechselt.
+    const list = devicePriority(role);
+    const reachable = list.includes('') ? list.slice(0, list.indexOf('')) : list; // hinter dem Systemstandard kommt nichts mehr dran
+    const others = reachable.filter((n) => n && n !== current);
+    const anchor = select.closest('.device-row') || select;
+    let hint = anchor.nextElementSibling && anchor.nextElementSibling.classList.contains('device-alt') ? anchor.nextElementSibling : null;
+    if (!hint) {
+      hint = document.createElement('small');
+      hint.className = 'device-alt muted small';
+      anchor.after(hint);
+    }
+    hint.hidden = !others.length;
+    hint.textContent = others.length
+      ? `Automatisch, wenn angeschlossen: ${others.map((n) => (isConnected(role, n) ? n : `${n} (nicht angeschlossen)`)).join(', ')}`
+      : '';
+  }
+}
+
+function forgetDevices() {
+  const priority = {};
+  const current = {};
+  for (const role of Object.keys(DEVICE_ROLES)) {
+    current[role] = resolveDevice(role);
+    priority[role] = [current[role]];
+  }
+  audioCfg = { ...audioCfg, ...current, priority };
+  window.phone.setAudio(audioCfg);
+  fillDeviceSelects();
+  toast('Gemerkte Audiogeräte vergessen');
+}
+
+async function openSettings(tab) {
+  if (tab) setSettingsTab(tab);
+  await refreshDevices();
+  fillDeviceSelects();
   syncHeadset(); // Gerätelabels sind jetzt frisch -> passendes Headset (VID:PID) anbinden
   updateHeadsetStatus();
   $('settings').showModal();
   startMeter();
 }
 
-function onDeviceChange() {
-  audioCfg = {
-    ...audioCfg,
-    microphone: $('micSelect').value,
-    speaker: $('speakerSelect').value,
-    ringer: $('ringerSelect').value,
-    spkMicrophone: $('spkMicSelect').value,
-    spkSpeaker: $('spkSpeakerSelect').value,
-  };
+function onDeviceChange(e) {
+  chooseDevice(DEVICE_SELECTS[e.target.id], e.target.value);
   window.phone.setAudio(audioCfg);
+  fillDeviceSelects();
   applySinks();
   startMeter();
   syncHeadset(); // Gesprächs-Gerät geändert -> passendes Headset neu wählen
@@ -2042,7 +2104,7 @@ async function startMeter() {
   const token = {};
   meter = token;
   try {
-    const id = deviceId('audioinput', audioCfg.microphone);
+    const id = deviceId('audioinput', resolveDevice('microphone'));
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: id ? { exact: id } : undefined } });
     if (meter !== token) {
       stream.getTracks().forEach((t) => t.stop());
@@ -2261,7 +2323,8 @@ $('themeToggle').onclick = () => {
 };
 systemDark.addEventListener('change', renderStatusbar);
 $('gateBtn').onclick = unlockAudio;
-for (const id of ['micSelect', 'speakerSelect', 'ringerSelect', 'spkMicSelect', 'spkSpeakerSelect']) $(id).onchange = onDeviceChange;
+for (const id of Object.keys(DEVICE_SELECTS)) $(id).onchange = onDeviceChange;
+$('forgetDevices').onclick = forgetDevices;
 $('testSpeaker').onclick = () => testTone('ringback');
 $('testRinger').onclick = () => testTone('ring');
 $('ringtoneChoose').onclick = chooseRingtone;
@@ -2269,10 +2332,21 @@ $('ringtoneSelect').onchange = chooseRingtonePreset;
 for (const b of document.querySelectorAll('.stab')) b.onclick = () => setSettingsTab(b.dataset.stab);
 $('settings').addEventListener('close', stopMeter);
 // Kennungen der eingestellten Geräte, soweit vorhanden ('' = fehlt) – um ein Wiederanstecken zu erkennen
+function configuredDevices() {
+  return [['audioinput', activeMic()], ['audiooutput', activeSpeaker()], ['audiooutput', resolveDevice('ringer')]];
+}
 function configuredDeviceIds() {
-  return [['audioinput', activeMic()], ['audiooutput', activeSpeaker()], ['audiooutput', audioCfg.ringer]].map(([kind, name]) =>
-    deviceId(kind, name),
-  );
+  return configuredDevices().map(([kind, name]) => deviceId(kind, name));
+}
+// Andocken/Umstecken: Hat die Merkliste auf ein anderes Geraet gewechselt, einmal melden (es kommen mehrere
+// Ereignisse kurz hintereinander).
+let deviceToastTimer = null;
+function announceDeviceSwitch() {
+  clearTimeout(deviceToastTimer);
+  deviceToastTimer = setTimeout(() => {
+    const label = (name) => name || 'Systemstandard';
+    toast(`Audio: ${label(activeSpeaker())} · Mikrofon: ${label(activeMic())}`);
+  }, 1500);
 }
 // Headset an-/abgesteckt: gespeicherte Auswahl neu zuordnen. Kommt ein eingestelltes Gerät wieder (oder mit
 // neuer Kennung), bleibt die Audio-Kette sonst manchmal stehen wie nach dem Entsperren (Mikrofon offen, aber
@@ -2280,13 +2354,24 @@ function configuredDeviceIds() {
 const REPLUG_RESTART_MS = 2000;
 let replugRestart = null;
 navigator.mediaDevices.addEventListener('devicechange', async () => {
+  const beforeNames = configuredDevices().map(([, name]) => name);
   const before = configuredDeviceIds();
   await refreshDevices();
   applySinks({ force: true });
+  const switched = configuredDevices().some(([, name], i) => name !== beforeNames[i]);
+  if (switched) {
+    syncHeadset(); // Gespraechs-Geraet gewechselt -> passendes HID-Headset
+    announceDeviceSwitch();
+  }
+  if ($('settings').open) {
+    fillDeviceSelects();
+    startMeter();
+  }
   const after = configuredDeviceIds();
-  if (!audio || !after.some((id, i) => id && id !== before[i])) return;
+  if (!audio || !(switched || after.some((id, i) => id && id !== before[i]))) return;
   clearTimeout(replugRestart);
-  replugRestart = setTimeout(() => restartAudio('Headset wieder angeschlossen'), REPLUG_RESTART_MS);
+  const reason = switched ? 'Audiogerät gewechselt' : 'Headset wieder angeschlossen';
+  replugRestart = setTimeout(() => restartAudio(reason), REPLUG_RESTART_MS);
 });
 setInterval(updateCallStatus, 1000);
 
