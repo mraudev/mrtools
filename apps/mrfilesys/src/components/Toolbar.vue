@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue";
-import { ArrowLeft, ArrowRight, ArrowUp, ChevronRight, Globe, LoaderCircle, Monitor, RefreshCw, Search, X } from "@lucide/vue";
+import { ArrowLeft, ArrowRight, ArrowUp, ChevronRight, Globe, LoaderCircle, Monitor, RefreshCw, Search, TextSearch, X } from "@lucide/vue";
 import Tip from "@mrtools/ui/components/Tip";
 import { toastError } from "@mrtools/ui/lib/toast";
 import { api } from "@/lib/api";
@@ -42,7 +42,7 @@ async function submit() {
 function onSearchKeydown(event: KeyboardEvent) {
   if (event.key === "Escape") {
     state.filter = "";
-    search.everywhere = false;
+    search.everywhere = search.content = false;
     (event.target as HTMLInputElement).blur();
   } else if (event.key === "ArrowDown" || event.key === "Enter") {
     event.preventDefault();
@@ -120,6 +120,18 @@ function onSearchKeydown(event: KeyboardEvent) {
         <Globe />
       </button>
     </Tip>
+    <Tip :text="search.content ? 'Nach Namen suchen' : 'In Dateiinhalten suchen (Ordner und Unterordner)'" side="bottom">
+      <button
+        class="icon-btn"
+        :class="search.content && 'bg-accent/15 text-accent-text'"
+        aria-label="In Dateiinhalten suchen"
+        :aria-pressed="search.content"
+        :disabled="!state.path"
+        @click="(search.content = !search.content), ($refs.searchInput as HTMLInputElement).focus()"
+      >
+        <TextSearch />
+      </button>
+    </Tip>
     <div class="relative w-72 shrink-0">
       <Search class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
       <input
@@ -127,9 +139,15 @@ function onSearchKeydown(event: KeyboardEvent) {
         ref="searchInput"
         v-model="state.filter"
         class="input pr-7 pl-8"
-        :class="search.everywhere && 'border-accent/60'"
+        :class="(search.everywhere || search.content) && 'border-accent/60'"
         :placeholder="
-          search.everywhere ? 'Alle Laufwerke durchsuchen …' : state.path ? 'In diesem Ordner suchen (Strg+F)' : 'Filtern (Strg+F)'
+          search.everywhere
+            ? 'Alle Laufwerke durchsuchen …'
+            : search.content && state.path
+              ? 'In Dateiinhalten suchen …'
+              : state.path
+                ? 'In diesem Ordner suchen (Strg+F)'
+                : 'Filtern (Strg+F)'
         "
         spellcheck="false"
         @keydown="onSearchKeydown"

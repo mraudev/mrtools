@@ -27,6 +27,12 @@ Dateien und Ordner durchsuchen und verwalten – ähnlich wie der Windows-Explor
   Laufwerks-Index. Ordner außerhalb (USB, Netz) werden zur Suche eingelesen und beim Weitertippen wiederverwendet;
   bei jeder neuen Suche werden sie im Hintergrund neu eingelesen (<kbd>F5</kbd> ebenso). In den Treffern
   lässt sich mehrfach auswählen (Strg/Umschalt+Klick, <kbd>Strg</kbd>+<kbd>A</kbd>), kopieren, ausschneiden und löschen
+- **Suche in Dateiinhalten** (Knopf neben dem Suchfeld): durchsucht die Dateien im aktuellen Ordner samt
+  Unterordnern parallel nach einem Text (ohne Groß-/Kleinschreibung) und zeigt die Treffer schon während der Suche
+  mit den Fundzeilen. Textdateien in UTF-8, UTF-16 oder Windows-1252; Binärdateien, `.git` und `node_modules`
+  werden übersprungen. Ein Feld begrenzt auf Dateitypen (`*.ts, md`), per Haken wird auch der Text von PDF-,
+  Word-, Excel-, PowerPoint- und OpenDocument-Dateien gelesen. Kein Index – immer aktuell
+  (z. B. ~110.000 Dateien in 1,5 s, beim ersten Lesen von der Platte länger)
 - Versteckte Dateien ein-/ausblenden (<kbd>Strg</kbd>+<kbd>H</kbd>)
 - **Detailbereich** (<kbd>Alt</kbd>+<kbd>P</kbd>) mit Vorschau für Bilder, Videos, Audio und Text, Eigenschaften
   und Berechnung der Ordnergröße

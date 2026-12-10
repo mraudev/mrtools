@@ -30,7 +30,7 @@ const NONE: u32 = u32::MAX;
 const MAGIC: &[u8; 8] = b"MRFSIDX2";
 
 /// Folders that are left out: deleted files with cryptic names, and nothing readable anyway.
-fn skipped(name: &str) -> bool {
+pub(crate) fn skipped(name: &str) -> bool {
     name.eq_ignore_ascii_case("$Recycle.Bin") || name.eq_ignore_ascii_case("System Volume Information")
 }
 
@@ -467,7 +467,7 @@ fn parse(query: &str) -> Vec<Term> {
 }
 
 /// Wildcard match of a whole name (`*` any text, `?` one character).
-fn wildcard(pattern: &[char], name: &str) -> bool {
+pub(crate) fn wildcard(pattern: &[char], name: &str) -> bool {
     let name: Vec<char> = name.chars().collect();
     let (mut p, mut n, mut star, mut mark) = (0, 0, usize::MAX, 0);
     while n < name.len() {

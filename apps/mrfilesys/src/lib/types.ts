@@ -109,7 +109,22 @@ export interface SearchHit {
   size: number;
   /** ms since 1970, 0 if the file is gone. */
   modified: number;
+  /** Content search: the first matching lines … */
+  matches?: ContentLine[];
+  /** … and how many lines match. */
+  count?: number;
 }
+
+export interface ContentLine {
+  /** From 1. */
+  line: number;
+  text: string;
+}
+
+/** Streamed by `search_content`: hits found since the last event, then the end. */
+export type ContentEvent =
+  | { kind: "Hits"; hits: SearchHit[]; total: number; files: number }
+  | { kind: "Done"; total: number; files: number; elapsedMs: number };
 
 export interface SearchResults {
   /** All matches – `hits` holds only the first ones. */

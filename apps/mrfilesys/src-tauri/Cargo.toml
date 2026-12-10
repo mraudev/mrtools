@@ -28,6 +28,9 @@ sha1 = "0.10"
 md-5 = "0.10"
 memchr = "2"
 png = "0.18"
+# Text of Office files (zip of XML) and PDFs for the content search.
+zip = { version = "4", default-features = false, features = ["deflate"] }
+pdf-extract = "0.12"
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]

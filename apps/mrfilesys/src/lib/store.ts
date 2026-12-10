@@ -41,6 +41,9 @@ interface Settings {
   activeTab: number;
   /** "mrfilesys hier öffnen" in Explorer's context menu. */
   contextMenu: boolean;
+  /** Content search: files searched (e.g. `*.ts, md`, empty for all) and whether PDF/Office files are read. */
+  contentPatterns: string;
+  contentDocuments: boolean;
   git: GitSettings;
 }
 
@@ -57,6 +60,8 @@ const defaults: Settings = {
   tabs: [],
   activeTab: 0,
   contextMenu: false,
+  contentPatterns: "",
+  contentDocuments: false,
   git: { enabled: true, clean: false, colorNames: true, ignored: true, branch: true },
 };
 

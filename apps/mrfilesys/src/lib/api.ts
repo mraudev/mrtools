@@ -1,7 +1,8 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, type Channel } from "@tauri-apps/api/core";
 import type {
   Clipboard,
   ConflictChoice,
+  ContentEvent,
   Drive,
   Entry,
   Hashes,
@@ -27,6 +28,9 @@ export const api = {
   hashes: (path: string) => invoke<Hashes>("hashes", { path }),
   search: (query: string, limit: number, within: string | null, fresh: boolean) =>
     invoke<SearchResults>("search", { query, limit, within, fresh }),
+  searchContent: (query: string, within: string, patterns: string, documents: boolean, limit: number, events: Channel<ContentEvent>) =>
+    invoke<void>("search_content", { query, within, patterns, documents, limit, events }),
+  cancelContentSearch: () => invoke<void>("cancel_content_search"),
   setContextMenu: (enabled: boolean) => invoke<void>("set_context_menu", { enabled }),
   searchStatus: () => invoke<IndexStatus>("search_status"),
   rebuildIndex: () => invoke<void>("rebuild_index"),

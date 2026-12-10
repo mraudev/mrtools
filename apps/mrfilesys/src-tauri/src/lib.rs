@@ -1,5 +1,6 @@
 use tauri::{Emitter, Manager};
 
+mod content;
 mod context_menu;
 mod delete;
 mod drives;
@@ -33,6 +34,7 @@ pub fn run() {
         .manage(delete::Deletions::default())
         .manage(transfer::Transfers::default())
         .manage(search::Search::default())
+        .manage(content::Contents::default())
         .manage(icons::Icons::default())
         .setup(|app| {
             search::init(app.handle());
@@ -66,6 +68,8 @@ pub fn run() {
             search::search,
             search::search_status,
             search::rebuild_index,
+            content::search_content,
+            content::cancel_content_search,
             icons::file_icons,
             git::git_status,
             git::git_last_commit,

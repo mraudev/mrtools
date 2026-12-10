@@ -1,9 +1,10 @@
 import { reactive, watch } from "vue";
+import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { toastError } from "@mrtools/ui/lib/toast";
 import { api } from "./api";
-import { state } from "./store";
-import type { IndexStatus, SearchHit } from "./types";
+import { settings, state } from "./store";
+import type { ContentEvent, IndexStatus, SearchHit } from "./types";
 
 /** Hits shown at most – the total is still counted. */
 export const LIMIT = 500;
@@ -12,6 +13,10 @@ export const LIMIT = 500;
 export const search = reactive({
   /** The search box searches all drives instead of the current folder and its subfolders. */
   everywhere: false,
+  /** The search box searches in the contents of the files below the current folder. */
+  content: false,
+  /** Content search: files searched so far. */
+  files: 0,
   hits: [] as SearchHit[],
   total: 0,
   elapsedMs: 0,
@@ -35,11 +40,13 @@ async function run() {
   const query = state.filter.trim();
   const mine = ++token;
   if (!searching()) {
+    if (search.loading && search.content) api.cancelContentSearch().catch(() => {});
     search.hits = [];
     search.total = 0;
     search.loading = false;
     return;
   }
+  if (search.content) return runContent(query, mine);
   const within = search.everywhere ? null : state.path;
   const reread = within !== null && fresh;
   fresh = false;
@@ -59,9 +66,44 @@ async function run() {
   }
 }
 
+/** Searches the contents of the files below the folder; hits arrive while it runs. */
+async function runContent(query: string, mine: number) {
+  search.hits = [];
+  search.total = search.files = 0;
+  search.loading = true;
+  search.reading = search.refreshing = false;
+  const events = new Channel<ContentEvent>();
+  events.onmessage = (event) => {
+    if (mine !== token) return;
+    search.total = event.total;
+    search.files = event.files;
+    if (event.kind === "Hits") search.hits.push(...event.hits);
+    else {
+      search.elapsedMs = event.elapsedMs;
+      search.loading = false;
+    }
+  };
+  try {
+    await api.searchContent(query, state.path, settings.contentPatterns, settings.contentDocuments, LIMIT, events);
+  } catch (e) {
+    if (mine === token) {
+      search.loading = false;
+      toastError("Suche fehlgeschlagen", e);
+    }
+  }
+}
+
 /** Searches again, e.g. after deleting hits (they are left out then). */
-export function rerunSearch() {
-  if (searching()) run();
+export async function rerunSearch() {
+  if (!searching()) return;
+  if (!search.content) return run();
+  // Reading all files again would take long – only the hits that are gone are left out.
+  const gone = new Set<string>();
+  await Promise.all(search.hits.map((h) => api.stat(h.path).catch(() => gone.add(h.path))));
+  if (gone.size) {
+    search.hits = search.hits.filter((h) => !gone.has(h.path));
+    search.total = Math.max(0, search.total - gone.size);
+  }
 }
 
 /** Reads the folder again (F5) – finds what was added since the search started. */
@@ -83,11 +125,21 @@ export function rebuildIndex() {
 
 export async function initSearch() {
   watch(
-    () => [state.filter, search.everywhere] as const,
+    () => [state.filter, search.everywhere, search.content, settings.contentPatterns, settings.contentDocuments] as const,
     () => {
       clearTimeout(timer);
-      timer = setTimeout(run, 120);
+      // Reading file contents takes a while – started only once typing pauses.
+      timer = setTimeout(run, search.content ? 350 : 120);
     },
+  );
+  // Searching all drives and searching contents exclude each other.
+  watch(
+    () => search.everywhere,
+    (on) => on && (search.content = false),
+  );
+  watch(
+    () => search.content,
+    (on) => (on ? (search.everywhere = false) : api.cancelContentSearch().catch(() => {})),
   );
   // A new search (or one in another folder) reads the folder again.
   watch(
@@ -105,7 +157,7 @@ export async function initSearch() {
     const finished = search.status.building && !payload.building;
     search.status = payload;
     // Results from the old (or a missing) index are refreshed with the new one.
-    if (finished || (payload.entries && !search.total)) run();
+    if (!search.content && (finished || (payload.entries && !search.total))) run();
   });
   search.status = await api.searchStatus();
 }
