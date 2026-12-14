@@ -560,3 +560,4 @@ dialog label.check { display: flex; gap: 10px; align-items: flex-start; margin: 
   font-size: 14px;
 }
 .toast.error { border-color: rgba(239, 68, 68, 0.5); color: var(--danger); }
+#forgetDevices { margin-top: 8px; }
