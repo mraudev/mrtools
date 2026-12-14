@@ -1915,38 +1915,38 @@ function setSettingsTab(id) {
   for (const p of document.querySelectorAll('.spanel')) p.hidden = p.dataset.stab !== id;
 }
 
-// Merkliste je Rolle: gewaehlte Geraete in Rangfolge, z. B. Buero- vor Homeoffice-Headset; '' = Systemstandard.
-// Benutzt wird das erste angeschlossene - so wechselt die App beim Umstecken des Docks von selbst.
+// Merkliste je Rolle: gewählte Geräte in Rangfolge, z. B. Büro- vor Homeoffice-Headset; '' = Systemstandard.
+// Benutzt wird das erste angeschlossene – so wechselt die App beim Umstecken des Docks von selbst.
 const DEVICE_ROLES = { microphone: 'audioinput', speaker: 'audiooutput', ringer: 'audiooutput', spkMicrophone: 'audioinput', spkSpeaker: 'audiooutput' };
 const DEVICE_SELECTS = { micSelect: 'microphone', speakerSelect: 'speaker', ringerSelect: 'ringer', spkMicSelect: 'spkMicrophone', spkSpeakerSelect: 'spkSpeaker' };
 const MAX_REMEMBERED = 8;
 
 function devicePriority(role) {
   const list = audioCfg.priority && audioCfg.priority[role];
-  return Array.isArray(list) && list.length ? list : [audioCfg[role] || '']; // bisher: nur ein Geraet
+  return Array.isArray(list) && list.length ? list : [audioCfg[role] || '']; // bisher: nur ein Gerät
 }
 
 function isConnected(role, name) {
   return !name || !!findDevice(DEVICE_ROLES[role], name);
 }
 
-// Ist keins der gemerkten Geraete da, bleibt es beim erstgereihten: applySinks meldet es dann als fehlend und
-// sieht regelmaessig nach, statt still auf den Systemstandard zu gehen.
+// Ist keins der gemerkten Geräte da, bleibt es beim erstgereihten: applySinks meldet es dann als fehlend und
+// sieht regelmäßig nach, statt still auf den Systemstandard zu gehen.
 function resolveDevice(role) {
   const list = devicePriority(role);
   const hit = list.find((name) => isConnected(role, name));
   return hit !== undefined ? hit : list[0];
 }
 
-// Die Wahl gilt gegenueber den jetzt angeschlossenen Geraeten: Sie rueckt vor das bisher benutzte, bleibt aber
-// hinter gemerkten Geraeten, die gerade fehlen (zu Hause gewaehlt -> das Buero-Headset behaelt im Buero Vorrang).
+// Die Wahl gilt gegenüber den jetzt angeschlossenen Geräten: Sie rückt vor das bisher benutzte, bleibt aber
+// hinter gemerkten Geräten, die gerade fehlen (zu Hause gewählt -> das Büro-Headset behält im Büro Vorrang).
 function chooseDevice(role, name) {
-  // auch Linphone-Altnamen ohne "(vid:pid)" desselben Geraets ersetzen
+  // auch Linphone-Altnamen ohne "(vid:pid)" desselben Geräts ersetzen
   const list = devicePriority(role).filter((n) => n !== name && !(n && name.startsWith(n)));
   const at = list.findIndex((n) => isConnected(role, n));
   list.splice(at < 0 ? list.length : at, 0, name);
   while (list.length > MAX_REMEMBERED) {
-    // das am niedrigsten eingestufte Geraet faellt raus (nie die neue Wahl oder der Systemstandard)
+    // das am niedrigsten eingestufte Gerät fällt raus (nie die neue Wahl oder der Systemstandard)
     let drop = list.length - 1;
     while (drop > 0 && (list[drop] === name || !list[drop])) drop--;
     list.splice(drop, 1);
@@ -1963,8 +1963,10 @@ function fillDeviceSelects() {
     select.append(new Option('Systemstandard', ''));
     for (const d of devices.filter((x) => x.kind === kind)) select.append(new Option(d.label, d.label));
     const dev = findDevice(kind, current);
-    select.value = dev ? dev.label : '';
-    // Gemerkte Ausweichgeraete zeigen, damit klar ist, wohin die App von selbst wechselt.
+    // Fehlt das gewählte Gerät (und kein gemerktes ist da), zeigen, worauf mrphone wartet – nicht „Systemstandard“
+    if (current && !dev) select.append(new Option(`${current} (nicht angeschlossen)`, current));
+    select.value = dev ? dev.label : current;
+    // Gemerkte Ausweichgeräte zeigen, damit klar ist, wohin die App von selbst wechselt.
     const list = devicePriority(role);
     const reachable = list.includes('') ? list.slice(0, list.indexOf('')) : list; // hinter dem Systemstandard kommt nichts mehr dran
     const others = reachable.filter((n) => n && n !== current);
@@ -2338,7 +2340,7 @@ function configuredDevices() {
 function configuredDeviceIds() {
   return configuredDevices().map(([kind, name]) => deviceId(kind, name));
 }
-// Andocken/Umstecken: Hat die Merkliste auf ein anderes Geraet gewechselt, einmal melden (es kommen mehrere
+// Andocken/Umstecken: Hat die Merkliste auf ein anderes Gerät gewechselt, einmal melden (es kommen mehrere
 // Ereignisse kurz hintereinander).
 let deviceToastTimer = null;
 function announceDeviceSwitch() {
@@ -2360,7 +2362,7 @@ navigator.mediaDevices.addEventListener('devicechange', async () => {
   applySinks({ force: true });
   const switched = configuredDevices().some(([, name], i) => name !== beforeNames[i]);
   if (switched) {
-    syncHeadset(); // Gespraechs-Geraet gewechselt -> passendes HID-Headset
+    syncHeadset(); // Gesprächs-Gerät gewechselt -> passendes HID-Headset
     announceDeviceSwitch();
   }
   if ($('settings').open) {
