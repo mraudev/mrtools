@@ -169,9 +169,59 @@ fn office_text(bytes: &[u8], ext: &str) -> Option<String> {
     }
 }
 
-fn pdf_text(bytes: &[u8]) -> Option<String> {
-    // The PDF parser panics on some broken files – such a file is just not searched.
-    std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes).ok()).ok().flatten()
+/// Argument that makes the app print the text of a PDF and exit (see `pdf_text`).
+pub const PDF_ARG: &str = "--pdf-text";
+/// A PDF that takes longer is not searched.
+const PDF_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// For `mrfilesys --pdf-text <file>`: prints the text of the PDF; true if the app was started for that.
+pub fn pdf_child() -> bool {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.len() != 3 || args[1] != PDF_ARG {
+        return false;
+    }
+    let text = fs::read(&args[2]).ok().and_then(|bytes| pdf_extract::extract_text_from_mem(&bytes).ok());
+    if let Some(text) = text {
+        use std::io::Write;
+        let _ = std::io::stdout().write_all(text.as_bytes());
+    }
+    true
+}
+
+/// The text of a PDF, read by a second copy of the app: the PDF parser panics on some broken files
+/// (which ends the whole process – the app is built with `panic = "abort"`) and takes very long on
+/// some others. Such a file is just not searched.
+fn pdf_text(path: &Path) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(std::env::current_exe().ok()?);
+    command.arg(PDF_ARG).arg(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read while it runs – a full pipe would stop it.
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        stdout.read_to_end(&mut text).map(|_| text).ok()
+    });
+    let deadline = Instant::now() + PDF_TIMEOUT;
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let text = reader.join().ok()??;
+    finished.then(|| String::from_utf8(text).ok()).flatten().filter(|t| !t.is_empty())
 }
 
 fn file_text(path: &Path, size: u64, ext: &str, documents: bool) -> Option<String> {
@@ -179,9 +229,11 @@ fn file_text(path: &Path, size: u64, ext: &str, documents: bool) -> Option<Strin
     if document && !documents || size > if document { MAX_DOCUMENT } else { MAX_TEXT } {
         return None;
     }
+    if ext == "pdf" {
+        return pdf_text(path);
+    }
     if document {
-        let bytes = fs::read(path).ok()?;
-        return if ext == "pdf" { pdf_text(&bytes) } else { office_text(&bytes, ext) };
+        return office_text(&fs::read(path).ok()?, ext);
     }
     // The start first: binary files (most of a build folder) are recognized there without reading them.
     let mut file = fs::File::open(path).ok()?;
@@ -362,6 +414,13 @@ impl Job {
     }
 }
 
+/// Reading the files can keep its threads busy for a long time – in a pool of its own, so other
+/// searches (which use the global one) answer meanwhile.
+fn content_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("content-{i}")).build().unwrap())
+}
+
 /// Searches the files below `within` for `query` (case-insensitive) and streams the hits to `events`;
 /// `patterns` limits the files searched (e.g. `*.ts, md`), `documents` includes PDF and Office files.
 /// At most `limit` files are reported, all are counted. A new search stops the one running.
@@ -399,7 +458,7 @@ pub async fn search_content(
         {
             let (job, finished) = (job.clone(), finished.clone());
             std::thread::spawn(move || {
-                rayon::scope(|scope| job.walk(scope, PathBuf::from(within)));
+                content_pool().scope(|scope| job.walk(scope, PathBuf::from(within)));
                 finished.store(true, Ordering::Release);
             });
         }

@@ -693,6 +693,13 @@ fn status(search: &Search) -> Status {
     }
 }
 
+/// Reading all drives keeps its threads busy for seconds to minutes – in a pool of its own, so searches
+/// (which use the global one) are not held up until it is done.
+fn index_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("index-{i}")).build().unwrap())
+}
+
 /// Builds the index in the background (unless that is running already) and reports via
 /// `index-status` events.
 fn rebuild(app: &AppHandle) {
@@ -714,7 +721,7 @@ fn rebuild(app: &AppHandle) {
             }
         });
 
-        let mut index = build(&crate::drives::fixed_roots(), &search.scanned);
+        let mut index = index_pool().install(|| build(&crate::drives::fixed_roots(), &search.scanned));
         let unknown: Vec<PathBuf> = {
             // Changes made while reading may be missing – they were kept and are applied now.
             let mut pending = search.pending.lock().unwrap();

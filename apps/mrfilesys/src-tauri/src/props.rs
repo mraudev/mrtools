@@ -48,33 +48,48 @@ fn round_up(size: u64, cluster: u64) -> u64 {
     }
 }
 
-/// Adds `path` and – for folders – everything below it. Links are counted, not followed.
-fn walk(path: &Path, cluster: u64, totals: &Totals, top: bool) {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+fn add_file(meta: &fs::Metadata, cluster: u64, totals: &Totals) {
+    totals.files.fetch_add(1, Ordering::Relaxed);
+    totals.size.fetch_add(meta.len(), Ordering::Relaxed);
+    totals.on_disk.fetch_add(round_up(meta.len(), cluster), Ordering::Relaxed);
+}
+
+/// Adds `path` and – for folders – everything below it. Links are not counted or followed.
+fn walk(path: &Path, cluster: u64, totals: &Totals) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {}
+        Ok(meta) if meta.is_dir() => walk_dir(path, cluster, totals),
+        Ok(meta) => add_file(&meta, cluster, totals),
         Err(_) => {
             totals.errors.fetch_add(1, Ordering::Relaxed);
-            return;
         }
-    };
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        if !top {
-            totals.dirs.fetch_add(1, Ordering::Relaxed);
-        }
-        match fs::read_dir(path) {
-            Ok(entries) => {
-                let children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                children.par_iter().for_each(|child| walk(child, cluster, totals, false));
-            }
-            Err(_) => {
-                totals.errors.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    } else if !meta.file_type().is_symlink() {
-        totals.files.fetch_add(1, Ordering::Relaxed);
-        totals.size.fetch_add(meta.len(), Ordering::Relaxed);
-        totals.on_disk.fetch_add(round_up(meta.len(), cluster), Ordering::Relaxed);
     }
+}
+
+/// Adds everything below `dir`. Sizes come with the folder listing (on Windows, without opening each
+/// file); subfolders are read in parallel.
+fn walk_dir(dir: &Path, cluster: u64, totals: &Totals) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        totals.errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let Ok(meta) = entry.as_ref().map_err(|_| ()).and_then(|e| e.metadata().map_err(|_| ())) else {
+            totals.errors.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            totals.dirs.fetch_add(1, Ordering::Relaxed);
+            subdirs.extend(entry.ok().map(|e| e.path()));
+        } else {
+            add_file(&meta, cluster, totals);
+        }
+    }
+    subdirs.par_iter().for_each(|sub| walk_dir(sub, cluster, totals));
 }
 
 /// Total size of files and folders together with everything below them (in parallel).
@@ -84,7 +99,7 @@ pub async fn measure(paths: Vec<String>) -> Result<Measure, String> {
         let totals = Totals::default();
         paths.par_iter().for_each(|p| {
             let path = Path::new(p);
-            walk(path, imp::cluster_size(path), &totals, true);
+            walk(path, imp::cluster_size(path), &totals);
         });
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         Ok(Measure {
@@ -306,7 +321,7 @@ mod tests {
         fs::create_dir(dir.join("sub")).unwrap();
         fs::write(dir.join("sub").join("b"), "123").unwrap();
         let totals = Totals::default();
-        walk(&dir, 4096, &totals, true);
+        walk(&dir, 4096, &totals);
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         assert_eq!(
             (get(&totals.size), get(&totals.on_disk), get(&totals.files), get(&totals.dirs), get(&totals.errors)),
