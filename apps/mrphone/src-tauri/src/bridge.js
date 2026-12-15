@@ -2,6 +2,17 @@
 // nur über Tauri-Befehle (invoke) und -Ereignisse (listen). Läuft vor den Skripten der Seite.
 (() => {
   const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+  // Scheitert ein Aufruf über das IPC-Protokoll einmal, nimmt Tauri für den Rest der Laufzeit postMessage
+  // (meldet das nur in der Konsole). Ins Protokoll schreiben, mit dem Grund.
+  const warn = console.warn.bind(console);
+  console.warn = (...args) => {
+    warn(...args);
+    if (typeof args[0] === 'string' && args[0].startsWith('IPC custom protocol failed')) {
+      const err = args[1];
+      const text = `Tauri-IPC auf postMessage umgestellt: ${(err && (err.message || err)) || 'unbekannt'}`;
+      invoke('log_ui', { text }).catch(() => {});
+    }
+  };
   const on = (event, cb) => {
     window.__TAURI__.event.listen(event, (e) => cb(e.payload));
   };
