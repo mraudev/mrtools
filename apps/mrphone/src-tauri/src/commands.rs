@@ -283,18 +283,34 @@ pub fn get_cti(state: State<'_, AppState>) -> Value {
     cti_view(&state)
 }
 
-// Mikrofon-Audio aus der Oberfläche: Int16 (Little Endian) als Binärpaket.
+// Mikrofon-Audio aus der Oberfläche: Int16 (Little Endian) als Binärpaket. Scheitert ein Aufruf über das
+// IPC-Protokoll ein einziges Mal, schickt Tauri für den Rest der Laufzeit alles per postMessage – die Bytes
+// kommen dann als JSON-Zahlenliste. Beides annehmen, sonst bliebe das Mikrofon bis zum Neustart stumm.
+static AUDIO_IN_JSON: AtomicBool = AtomicBool::new(false);
+
 #[tauri::command]
 pub fn audio_in(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) {
-    if let tauri::ipc::InvokeBody::Raw(bytes) = request.body() {
-        let pcm = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| i16::from_le_bytes(*b))
-            .collect();
-        state.phone.send(PhoneCmd::Audio(pcm));
-    }
+    let json: Vec<u8>;
+    let bytes: &[u8] = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes,
+        tauri::ipc::InvokeBody::Json(Value::Array(list)) => {
+            if !AUDIO_IN_JSON.swap(true, Ordering::Relaxed) {
+                crate::logger::warn(
+                    "[Audio] Mikrofon kommt über den Ersatzweg (postMessage) – weiter wie gewohnt",
+                );
+            }
+            json = list.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect();
+            &json
+        }
+        _ => return,
+    };
+    let pcm = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    state.phone.send(PhoneCmd::Audio(pcm));
 }
 
 // Sprache der Gegenstelle zur Oberfläche: ein binärer Kanal für die ganze Laufzeit.
