@@ -4,6 +4,7 @@ import type { Drive, FileHit, NodeView, TypeStat } from "./types";
 /** Typed wrappers around the Rust commands in `src-tauri/src`. */
 export const api = {
   listDrives: () => invoke<Drive[]>("list_drives"),
+  launchPath: () => invoke<string | null>("launch_path"),
   startScan: (path: string) => invoke<number>("start_scan", { path }),
   cancelScan: () => invoke<void>("cancel_scan"),
   getNode: (index: number[]) => invoke<NodeView>("get_node", { index }),

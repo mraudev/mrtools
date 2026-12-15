@@ -201,4 +201,6 @@ export async function initStore() {
     else if (payload.id > state.scanId) earlyDone.set(payload.id, payload);
   });
   await loadDrives();
+  const launched = await api.launchPath().catch(() => null);
+  if (launched) startScan(launched);
 }

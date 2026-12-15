@@ -1,6 +1,12 @@
 mod drives;
 mod scan;
 
+/// A folder given at the start (`mrdiskspace.exe C:\Pfad`, e.g. from mrfilesys) – scanned right away.
+#[tauri::command]
+fn launch_path() -> Option<String> {
+    std::env::args().nth(1).filter(|p| std::path::Path::new(p).is_dir())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -16,6 +22,7 @@ pub fn run() {
             scan::get_node,
             scan::file_types,
             scan::largest_files,
+            launch_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
