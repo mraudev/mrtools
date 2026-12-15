@@ -1,6 +1,10 @@
 use tauri::{Emitter, Manager};
 
+mod archive;
+mod compare;
 mod content;
+mod duplicates;
+mod media;
 mod context_menu;
 mod delete;
 mod drives;
@@ -8,6 +12,7 @@ mod files;
 mod git;
 mod icons;
 mod props;
+mod recycle;
 mod search;
 mod shell;
 mod transfer;
@@ -47,6 +52,13 @@ pub fn run() {
             files::list_dir,
             files::stat,
             files::rename,
+            files::rename_many,
+            archive::extract,
+            archive::extract_temp,
+            archive::compress,
+            duplicates::find_duplicates,
+            duplicates::cancel_duplicates,
+            media::media_info,
             files::create,
             files::read_text,
             props::measure,
@@ -71,6 +83,12 @@ pub fn run() {
             search::search_status,
             search::rebuild_index,
             content::search_content,
+            recycle::restore,
+            transfer::move_back,
+            transfer::start_sync,
+            compare::compare_folders,
+            shell::diskspace_installed,
+            shell::open_in_diskspace,
             content::cancel_content_search,
             icons::file_icons,
             git::git_status,

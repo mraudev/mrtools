@@ -52,6 +52,24 @@ pub fn open_terminal(dir: String) -> Result<(), String> {
     command.spawn().map(drop).map_err(|e| e.to_string())
 }
 
+/// mrdiskspace (installed for the user, where its installer puts it), if there is one.
+fn diskspace_exe() -> Option<std::path::PathBuf> {
+    let exe = std::path::Path::new(&std::env::var_os("LOCALAPPDATA")?).join("mrdiskspace").join("mrdiskspace.exe");
+    exe.is_file().then_some(exe)
+}
+
+#[tauri::command]
+pub fn diskspace_installed() -> bool {
+    diskspace_exe().is_some()
+}
+
+/// Shows what takes the space in `dir` – mrdiskspace scans it right away.
+#[tauri::command]
+pub fn open_in_diskspace(dir: String) -> Result<(), String> {
+    let exe = diskspace_exe().ok_or("mrdiskspace ist nicht installiert")?;
+    std::process::Command::new(exe).arg(dir).spawn().map(drop).map_err(|e| e.to_string())
+}
+
 /// Moves into the recycle bin like Explorer (progress, warning for items too large for it, undo).
 #[tauri::command]
 pub async fn recycle(window: tauri::WebviewWindow, paths: Vec<String>) -> Result<(), String> {
@@ -65,6 +83,11 @@ pub async fn recycle(window: tauri::WebviewWindow, paths: Vec<String>) -> Result
     tauri::async_runtime::spawn_blocking(move || imp::recycle(owner, &paths))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+pub(crate) fn recycle_paths(paths: &[String]) -> Result<(), String> {
+    imp::recycle(0, paths)
 }
 
 /// Puts files on the Windows clipboard, so they can be pasted in Explorer as well.

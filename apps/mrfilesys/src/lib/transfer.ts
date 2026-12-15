@@ -3,8 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { toast, toastError } from "@mrtools/ui/lib/toast";
 import { api } from "./api";
 import { formatBytes, formatCount } from "./format";
-import { baseName } from "./paths";
+import { extractPaths, inArchive, readOnly } from "./archive";
+import { baseName, parentPath } from "./paths";
 import { refresh } from "./store";
+import { rememberTransfer } from "./undo";
 import type { ConflictChoice, TransferDone, TransferOp, TransferProgress } from "./types";
 
 export interface TransferJob {
@@ -46,6 +48,7 @@ function finish(done: TransferDone) {
   const job = transfers.get(done.id);
   transfers.delete(done.id);
   refresh({ quiet: true });
+  if (job) rememberTransfer(job.op, done.placed);
   const verb = job?.op === "move" ? "verschoben" : "kopiert";
   if (done.cancelled) {
     toast("info", job?.op === "move" ? "Verschieben abgebrochen" : "Kopieren abgebrochen", `${formatCount(done.files)} Dateien wurden bereits ${verb}.`);
@@ -84,6 +87,9 @@ function ask(op: TransferOp, target: string, names: string[]): Promise<ConflictC
  * `onSuccess` runs when everything went through (e.g. clearing the clipboard after cut & paste).
  */
 export async function startTransfer(op: TransferOp, paths: string[], target: string, onSuccess?: () => void) {
+  if (readOnly(target)) return;
+  // Out of an archive: unpacked (the archive stays as it is, also when "moving").
+  if (paths.some((p) => inArchive(parentPath(p)))) return extractPaths(paths, target);
   let choice: ConflictChoice = "keepBoth";
   try {
     const names = await api.checkConflicts(paths, target);
@@ -94,16 +100,29 @@ export async function startTransfer(op: TransferOp, paths: string[], target: str
     }
     const id = await api.startTransfer(op, paths, target, choice);
     const label = paths.length === 1 ? `„${baseName(paths[0])}“` : `${formatCount(paths.length)} Elemente`;
-    transfers.set(id, {
-      id, op, label, target, onSuccess,
-      files: 0, bytes: 0, totalFiles: 0, totalBytes: 0, failed: 0, current: "",
-    });
-    const done = earlyDone.get(id);
-    earlyDone.delete(id);
-    if (done) finish(done);
+    track(id, op, label, target, onSuccess);
   } catch (e) {
     toastError(op === "move" ? "Verschieben fehlgeschlagen" : "Kopieren fehlgeschlagen", e);
   }
+}
+
+/** Copies `[source, destination]` pairs (destinations free) – shown and undone like a copy. */
+export async function startSync(pairs: [string, string][], label: string, target: string) {
+  try {
+    track(await api.startSync(pairs), "copy", label, target);
+  } catch (e) {
+    toastError("Angleichen fehlgeschlagen", e);
+  }
+}
+
+function track(id: number, op: TransferOp, label: string, target: string, onSuccess?: () => void) {
+  transfers.set(id, {
+    id, op, label, target, onSuccess,
+    files: 0, bytes: 0, totalFiles: 0, totalBytes: 0, failed: 0, current: "",
+  });
+  const done = earlyDone.get(id);
+  earlyDone.delete(id);
+  if (done) finish(done);
 }
 
 export function cancelTransfer(id: number) {

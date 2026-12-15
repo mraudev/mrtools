@@ -9,6 +9,8 @@ import {
   ContextMenuTrigger,
 } from "reka-ui";
 import {
+  ArrowDown,
+  ArrowUp,
   ClipboardCopy,
   Copy,
   DatabaseZap,
@@ -29,20 +31,56 @@ import { copyPaths, copyToClipboard, deletePaths, openEntry, openProperties, sho
 import { formatBytes, formatCount, formatDate } from "@/lib/format";
 import { baseName, parentPath } from "@/lib/paths";
 import { LIMIT, rebuildIndex, refreshSearch, search } from "@/lib/search";
+import { parseQuery } from "@/lib/searchFilter";
 import { navigate, settings, state } from "@/lib/store";
 import type { SearchHit } from "@/lib/types";
 
 const COLUMNS = "grid-cols-[minmax(200px,2fr)_minmax(160px,3fr)_140px_90px]";
 
 const list = ref<HTMLElement>();
+
+type SortKey = "name" | "folder" | "modified" | "size";
+/** `null`: as found (best matches first; with a size or date filter largest or newest first). */
+const sortKey = ref<SortKey | null>(null);
+const ascending = ref(true);
+const collator = new Intl.Collator("de", { numeric: true, sensitivity: "base" });
+
+const hits = computed(() => {
+  const key = sortKey.value;
+  if (!key) return search.hits;
+  const dir = ascending.value ? 1 : -1;
+  const value = (h: SearchHit) => (key === "name" ? h.name : key === "folder" ? parentPath(h.path) : "");
+  return [...search.hits].sort((a, b) => {
+    if (key === "size") return (a.size - b.size) * dir;
+    if (key === "modified") return (a.modified - b.modified) * dir;
+    return collator.compare(value(a), value(b)) * dir;
+  });
+});
+
+/** Click on a column: sorted by it, again: the other way round, a third time: as found. */
+function sortBy(key: SortKey) {
+  if (sortKey.value !== key) {
+    sortKey.value = key;
+    // Newest and largest first feels natural for these columns.
+    ascending.value = key === "name" || key === "folder";
+  } else if (ascending.value === (key === "name" || key === "folder")) ascending.value = !ascending.value;
+  else sortKey.value = null;
+}
+
+const columns: { key: SortKey; label: string; class: string }[] = [
+  { key: "name", label: "Name", class: "pl-8" },
+  { key: "folder", label: "Ordner", class: "" },
+  { key: "modified", label: "Geändert", class: "" },
+  { key: "size", label: "Größe", class: "justify-end" },
+];
 const selected = ref(new Set<string>());
 /** Keyboard cursor (a path) and start of Shift ranges. */
 const focused = ref("");
 let anchor = "";
 
-const cursor = computed(() => Math.max(0, search.hits.findIndex((h) => h.path === focused.value)));
-const hit = computed(() => search.hits[cursor.value]);
-const chosen = computed(() => search.hits.filter((h) => selected.value.has(h.path)));
+const cursor = computed(() => Math.max(0, hits.value.findIndex((h) => h.path === focused.value)));
+const hit = computed(() => hits.value[cursor.value]);
+const chosen = computed(() => hits.value.filter((h) => selected.value.has(h.path)));
 const paths = computed(() => chosen.value.map((h) => h.path));
 const single = computed(() => (chosen.value.length === 1 ? chosen.value[0] : undefined));
 
@@ -57,10 +95,10 @@ watch(
 );
 
 function selectRange(to: string) {
-  const a = Math.max(0, search.hits.findIndex((h) => h.path === anchor));
-  const b = search.hits.findIndex((h) => h.path === to);
+  const a = Math.max(0, hits.value.findIndex((h) => h.path === anchor));
+  const b = hits.value.findIndex((h) => h.path === to);
   const [from, end] = a <= b ? [a, b] : [b, a];
-  selected.value = new Set(search.hits.slice(from, end + 1).map((h) => h.path));
+  selected.value = new Set(hits.value.slice(from, end + 1).map((h) => h.path));
 }
 
 function onClick(event: MouseEvent, h: SearchHit) {
@@ -82,7 +120,10 @@ function onContextmenu(h: SearchHit) {
 /** What is highlighted: the first plain search term in names, the whole query in file contents. */
 const term = computed(() => {
   const query = state.filter.trim().toLowerCase();
-  return search.content ? query : query.split(/\s+/).find((t) => t && !/[*?\\]/.test(t));
+  if (search.content) return query;
+  return parseQuery(query)
+    .text.split(/\s+/)
+    .find((t) => t && !/[*?\\]/.test(t));
 });
 
 /** `text` split around the search term, for highlighting. */
@@ -99,8 +140,8 @@ function openFolder(h: SearchHit) {
 
 /** Moves the cursor; with Shift the selection grows from the anchor. */
 async function move(index: number, extend: boolean) {
-  const i = Math.max(0, Math.min(index, search.hits.length - 1));
-  const path = search.hits[i]?.path;
+  const i = Math.max(0, Math.min(index, hits.value.length - 1));
+  const path = hits.value[i]?.path;
   if (!path) return;
   focused.value = path;
   if (extend) selectRange(path);
@@ -124,12 +165,12 @@ function onKeydown(event: KeyboardEvent) {
     PageDown: () => move(cursor.value + page, shift),
     PageUp: () => move(cursor.value - page, shift),
     Home: () => move(0, shift),
-    End: () => move(search.hits.length - 1, shift),
+    End: () => move(hits.value.length - 1, shift),
     Enter: () => hit.value && (ctrl ? openFolder(hit.value) : openEntry(hit.value)),
     Delete: () => deletePaths(paths.value, shift),
   };
   let action = event.altKey ? undefined : keys[event.key];
-  if (ctrl && key === "a") action = () => (selected.value = new Set(search.hits.map((h) => h.path)));
+  if (ctrl && key === "a") action = () => (selected.value = new Set(hits.value.map((h) => h.path)));
   if (ctrl && key === "c") action = () => (shift ? copyPaths(paths.value) : copyToClipboard(paths.value, false));
   if (ctrl && key === "x") action = () => copyToClipboard(paths.value, true);
   if (event.altKey && event.key === "Enter") action = () => paths.value.length && openProperties(paths.value);
@@ -174,6 +215,9 @@ function since(ms: number) {
         <span v-if="search.refreshing" class="ml-1 inline-flex items-center gap-1" title="Die Treffer stammen vom letzten Einlesen und werden gleich aktualisiert">
           · <LoaderCircle class="size-3 animate-spin" />wird aktualisiert</span
         >
+      </span>
+      <span v-if="search.invalid.length && !search.content" class="shrink-0 text-amber-600 dark:text-amber-400">
+        Unbekannter Filter: {{ search.invalid.join(", ") }}
       </span>
       <div class="flex-1" />
       <template v-if="search.content">
@@ -226,11 +270,21 @@ function since(ms: number) {
     </div>
 
     <template v-else>
-      <div class="grid shrink-0 border-b border-border px-1.5 text-xs font-medium text-muted-foreground [&>div]:px-2 [&>div]:py-1.5" :class="COLUMNS">
-        <div class="pl-8">Name</div>
-        <div>Ordner</div>
-        <div>Geändert</div>
-        <div class="text-right">Größe</div>
+      <div class="grid shrink-0 border-b border-border px-1.5 text-xs font-medium text-muted-foreground" :class="COLUMNS">
+        <button
+          v-for="column in columns"
+          :key="column.key"
+          class="flex h-7 items-center gap-1 px-2 transition-colors hover:text-foreground"
+          :class="[column.class, sortKey === column.key && 'text-foreground']"
+          :title="search.total > LIMIT ? `Sortiert die ersten ${formatCount(LIMIT)} Treffer` : undefined"
+          @click="sortBy(column.key)"
+        >
+          {{ column.label }}
+          <template v-if="sortKey === column.key">
+            <ArrowUp v-if="ascending" class="size-3" />
+            <ArrowDown v-else class="size-3" />
+          </template>
+        </button>
       </div>
 
       <ContextMenuRoot>
@@ -243,7 +297,7 @@ function since(ms: number) {
             @keydown="onKeydown"
           >
             <div
-              v-for="(h, i) in search.hits"
+              v-for="(h, i) in hits"
               :key="h.path"
               :data-index="i"
               class="cursor-default rounded-md border text-[13px]"
@@ -289,7 +343,7 @@ function since(ms: number) {
             </div>
 
             <div
-              v-if="!search.hits.length && !search.loading"
+              v-if="!hits.length && !search.loading"
               class="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground"
             >
               <SearchX class="size-8 opacity-60" />
@@ -298,7 +352,13 @@ function since(ms: number) {
                 Durchsucht werden Textdateien<template v-if="settings.contentDocuments">, PDF und Office</template> – ohne
                 <span class="kbd">.git</span> und <span class="kbd">node_modules</span>
               </p>
-              <p v-else class="text-xs">Tipp: <span class="kbd">*.pdf</span> für Endungen, <span class="kbd">projekte\ bericht</span> für Teile des Pfads</p>
+              <template v-else>
+                <p class="text-xs">Tipp: <span class="kbd">*.pdf</span> für Endungen, <span class="kbd">projekte\ bericht</span> für Teile des Pfads</p>
+                <p class="text-xs">
+                  Filter: <span class="kbd">größe:&gt;1GB</span> <span class="kbd">geändert:heute</span> (gestern, woche, monat,
+                  <span class="kbd">&lt;2026-01-01</span>) <span class="kbd">typ:bild</span> (video, audio, dokument, archiv, ordner, …)
+                </p>
+              </template>
             </div>
           </div>
         </ContextMenuTrigger>

@@ -58,6 +58,8 @@ struct Progress {
     failures: Mutex<Vec<Failure>>,
     current: Mutex<String>,
     cancel: AtomicBool,
+    /// Items that are new in the target: source and where it ended up (for undo).
+    placed: Mutex<Vec<(String, String)>>,
 }
 
 impl Progress {
@@ -195,6 +197,14 @@ fn transfer_one(source: &Path, target: &Path, op: Op, conflict: Conflict, progre
         progress.skipped.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    // Replaced or merged items cannot be undone – what was there before is gone.
+    let new = fs::symlink_metadata(&dest).is_err();
+    let place = || {
+        if new {
+            let pair = (source.to_string_lossy().into_owned(), dest.to_string_lossy().into_owned());
+            progress.placed.lock().unwrap().push(pair);
+        }
+    };
     if let Err(e) = clear_way(source, &dest) {
         return progress.fail(&dest, e);
     }
@@ -202,7 +212,7 @@ fn transfer_one(source: &Path, target: &Path, op: Op, conflict: Conflict, progre
         match fs::rename(source, &dest) {
             Ok(()) => {
                 progress.files.fetch_add(1, Ordering::Relaxed);
-                return;
+                return place();
             }
             // Across drives, or into an existing folder (merge): copy, then delete.
             Err(e) if e.raw_os_error() != Some(NOT_SAME_DEVICE) && !dest.is_dir() => return progress.fail(source, e),
@@ -213,8 +223,44 @@ fn transfer_one(source: &Path, target: &Path, op: Op, conflict: Conflict, progre
     copy_tree(source, &dest, progress);
     let clean = progress.failed.load(Ordering::Relaxed) == failed_before && !progress.cancelled();
     if op == Op::Move && clean && !crate::delete::remove_all(source) {
-        progress.fail(source, "Kopiert, aber die Quelle konnte nicht vollständig gelöscht werden");
+        return progress.fail(source, "Kopiert, aber die Quelle konnte nicht vollständig gelöscht werden");
     }
+    if clean {
+        place();
+    }
+}
+
+/// Undoes moves: each item goes back from where it was moved to (`(original, moved to)`).
+#[tauri::command]
+pub async fn move_back(pairs: Vec<(String, String)>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let progress = Progress::default();
+        for (original, moved) in &pairs {
+            let (original, moved) = (Path::new(original), Path::new(moved));
+            if fs::symlink_metadata(original).is_ok() {
+                progress.fail(original, "existiert schon wieder");
+                continue;
+            }
+            match fs::rename(moved, original) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(NOT_SAME_DEVICE) => {
+                    let failed_before = progress.failed.load(Ordering::Relaxed);
+                    copy_tree(moved, original, &progress);
+                    if progress.failed.load(Ordering::Relaxed) == failed_before && !crate::delete::remove_all(moved) {
+                        progress.fail(moved, "Zurückkopiert, aber nicht vollständig gelöscht");
+                    }
+                }
+                Err(e) => progress.fail(moved, e),
+            }
+        }
+        let failures = progress.failures.into_inner().unwrap();
+        match failures.is_empty() {
+            true => Ok(()),
+            false => Err(failures.iter().map(|f| format!("{}: {}", f.path, f.message)).collect::<Vec<_>>().join("\n")),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Names of `paths` that already exist in `target` (pasting into the own folder is no conflict).
@@ -261,6 +307,8 @@ struct DoneEvent {
     failures: Vec<Failure>,
     cancelled: bool,
     elapsed_ms: u64,
+    /// New items: source and where it ended up.
+    placed: Vec<(String, String)>,
 }
 
 /// Copies or moves `paths` into the folder `target` in the background and returns the job id.
@@ -279,7 +327,50 @@ pub fn start_transfer(
         return Err(format!("Zielordner nicht gefunden: {}", target.display()));
     }
     let sources: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let work = sources.clone();
+    Ok(spawn_job(app, &transfers, sources, move |progress| {
+        work.par_iter().for_each(|source| transfer_one(source, &target, op, conflict, progress));
+    }))
+}
 
+/// Copies each `(source, destination)` – for making folders the same. Destinations must not exist
+/// (the window moves what is replaced to the recycle bin first); missing parent folders are created.
+#[tauri::command]
+pub fn start_sync(app: AppHandle, transfers: State<'_, Transfers>, pairs: Vec<(String, String)>) -> u64 {
+    let sources = pairs.iter().map(|(source, _)| PathBuf::from(source)).collect();
+    spawn_job(app, &transfers, sources, move |progress| {
+        pairs.par_iter().for_each(|(source, dest)| copy_pair(Path::new(source), Path::new(dest), progress));
+    })
+}
+
+fn copy_pair(source: &Path, dest: &Path, progress: &Progress) {
+    if progress.cancelled() {
+        return;
+    }
+    if fs::symlink_metadata(dest).is_ok() {
+        return progress.fail(dest, "Existiert bereits");
+    }
+    if let Some(parent) = dest.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return progress.fail(parent, e);
+        }
+    }
+    let failed_before = progress.failed.load(Ordering::Relaxed);
+    copy_tree(source, dest, progress);
+    if progress.failed.load(Ordering::Relaxed) == failed_before && !progress.cancelled() {
+        let pair = (source.to_string_lossy().into_owned(), dest.to_string_lossy().into_owned());
+        progress.placed.lock().unwrap().push(pair);
+    }
+}
+
+/// Runs `work` in the background with progress events (`transfer-progress`, `transfer-done`) and
+/// returns the job id; `sources` are counted alongside for the totals.
+fn spawn_job(
+    app: AppHandle,
+    transfers: &Transfers,
+    sources: Vec<PathBuf>,
+    work: impl FnOnce(&Progress) + Send + 'static,
+) -> u64 {
     let id = transfers.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let progress = Arc::new(Progress::default());
     transfers.running.lock().unwrap().insert(id, progress.clone());
@@ -311,7 +402,7 @@ pub fn start_transfer(
 
     std::thread::spawn(move || {
         use tauri::Manager;
-        sources.par_iter().for_each(|source| transfer_one(source, &target, op, conflict, &progress));
+        work(&progress);
         done.store(true, Ordering::Relaxed);
         app.state::<Transfers>().running.lock().unwrap().remove(&id);
         let _ = app.emit(
@@ -325,10 +416,11 @@ pub fn start_transfer(
                 failures: progress.failures.lock().unwrap().clone(),
                 cancelled: progress.cancelled(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                placed: progress.placed.lock().unwrap().clone(),
             },
         );
     });
-    Ok(id)
+    id
 }
 
 /// Stops a running copy or move – what is done already stays.
@@ -375,6 +467,27 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("dst/src/sub/deep/c.txt")).unwrap(), "c");
         assert_eq!((p.files.load(Ordering::Relaxed), p.bytes.load(Ordering::Relaxed)), (3, 6));
         assert!(src.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn records_new_items_and_moves_them_back() {
+        let dir = temp_dir("placed");
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::write(dir.join("a").join("neu.txt"), "1").unwrap();
+        fs::write(dir.join("a").join("da.txt"), "2").unwrap();
+        fs::write(dir.join("b").join("da.txt"), "alt").unwrap();
+        let (neu, da) = (dir.join("a").join("neu.txt"), dir.join("a").join("da.txt"));
+        let p = run(Op::Move, &[&neu, &da], &dir.join("b"), Conflict::Replace);
+        // The replaced file cannot be undone – only the new one is recorded.
+        let placed = p.placed.into_inner().unwrap();
+        let s = |p: PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(placed, [(s(dir.join("a").join("neu.txt")), s(dir.join("b").join("neu.txt")))]);
+
+        tauri::async_runtime::block_on(move_back(placed)).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("a").join("neu.txt")).unwrap(), "1");
+        assert!(!dir.join("b").join("neu.txt").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -5,7 +5,7 @@ import { api } from "./api";
 import { insertFavorites, readFavorites, type Favorite } from "./favorites";
 import { sortEntries } from "./fileTypes";
 import { normalizePath, parentPath } from "./paths";
-import type { Drive, Entry, SortKey } from "./types";
+import type { Drive, Entry, OptionalColumn, SortKey } from "./types";
 
 export interface Place {
   label: string;
@@ -32,6 +32,11 @@ interface Settings {
   ascending: boolean;
   showHidden: boolean;
   showDetails: boolean;
+  /** Two folders side by side, and the folder of the inactive one. */
+  dualPane: boolean;
+  otherPath: string;
+  /** Extra columns of the list, in the order chosen. */
+  columns: OptionalColumn[];
   favorites: Favorite[];
   /** Sidebar sections that are collapsed. */
   collapsed: string[];
@@ -54,6 +59,9 @@ const defaults: Settings = {
   ascending: true,
   showHidden: false,
   showDetails: true,
+  dualPane: false,
+  otherPath: "",
+  columns: [],
   favorites: [],
   collapsed: [],
   lastPath: "",
@@ -102,6 +110,12 @@ export const state = reactive({
   cut: new Set<string>(),
   /** Paths waiting for confirmation of permanent deletion. */
   confirmDelete: [] as string[],
+  /** Folders compared (left = current one; empty: dialog closed). */
+  compare: null as { left: string; right: string } | null,
+  /** Folder searched for duplicate files (empty: dialog closed). */
+  duplicates: "",
+  /** Paths being renamed together in the rename dialog (empty: closed). */
+  bulkRename: [] as string[],
   /** Paths shown in the properties dialog (empty: closed). */
   properties: [] as string[],
   settingsOpen: false,
@@ -190,11 +204,18 @@ export function goUp() {
   navigate(parentPath(state.path), { select: state.path });
 }
 
+/** Also called on each refresh – reloads the other pane (set by it, avoids an import cycle). */
+let afterRefresh: () => void = () => {};
+export function onRefreshed(callback: () => void) {
+  afterRefresh = callback;
+}
+
 /** Reloads the current folder and keeps the selection where possible. */
 export async function refresh(options: { quiet?: boolean; select?: string[] } = {}) {
   // Never cancels a navigation under way – e.g. a folder handed over from Explorer, which also focuses
   // the window and so triggers a refresh of the old folder.
   if (state.loading) return;
+  afterRefresh();
   const path = state.path;
   let entries: Entry[];
   try {

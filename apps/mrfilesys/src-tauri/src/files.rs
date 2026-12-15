@@ -11,13 +11,13 @@ use std::{
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
-    name: String,
-    path: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
     is_dir: bool,
     /// Bytes, 0 for folders.
-    size: u64,
+    pub(crate) size: u64,
     /// ms since 1970, 0 if unknown.
-    modified: u64,
+    pub(crate) modified: u64,
     created: u64,
     hidden: bool,
     system: bool,
@@ -110,6 +110,22 @@ fn entry(path: PathBuf, meta: fs::Metadata) -> Entry {
     }
 }
 
+/// An entry that is not on disk itself, e.g. inside a ZIP archive.
+pub(crate) fn virtual_entry(path: PathBuf, name: String, is_dir: bool, size: u64, modified: u64) -> Entry {
+    Entry {
+        name,
+        path: path.to_string_lossy().into_owned(),
+        is_dir,
+        size,
+        modified,
+        created: 0,
+        hidden: false,
+        system: false,
+        readonly: true,
+        link: false,
+    }
+}
+
 fn read_dir(path: &Path) -> Result<Vec<Entry>, String> {
     let entries = fs::read_dir(path).map_err(|e| e.to_string())?;
     Ok(entries
@@ -125,7 +141,17 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 /// Contents of a folder (unsorted – the frontend sorts).
 #[tauri::command]
 pub async fn list_dir(path: String) -> Result<Vec<Entry>, String> {
-    blocking(move || read_dir(&normalize(&path))).await
+    blocking(move || {
+        let path = normalize(&path);
+        // A ZIP file, or a folder inside one.
+        if !path.is_dir() {
+            if let Some((archive, inner)) = crate::archive::split(&path) {
+                return crate::archive::list(&archive, &inner);
+            }
+        }
+        read_dir(&path)
+    })
+    .await
 }
 
 /// A single entry, e.g. to check a path typed into the address bar.
@@ -133,8 +159,17 @@ pub async fn list_dir(path: String) -> Result<Vec<Entry>, String> {
 pub async fn stat(path: String) -> Result<Entry, String> {
     blocking(move || {
         let path = normalize(&path);
-        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        Ok(entry(path, meta))
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => Ok(entry(path, meta)),
+            // Inside a ZIP archive: shown as folder, opening a file there unpacks it first.
+            Err(e) => match crate::archive::split(&path) {
+                Some(_) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    Ok(virtual_entry(path, name, true, 0, 0))
+                }
+                None => Err(e.to_string()),
+            },
+        }
     })
     .await
 }
@@ -165,6 +200,57 @@ pub async fn rename(path: String, name: String) -> Result<String, String> {
         Ok(to.to_string_lossy().into_owned())
     })
     .await
+}
+
+/// Renames several entries at once (`(path, new name)`, each within its folder) and returns the new
+/// paths. Done in two steps via temporary names, so names may be swapped (a → b, b → a); if anything
+/// fails, what was renamed already is put back.
+fn rename_all(renames: &[(String, String)]) -> Result<Vec<String>, String> {
+    let mut targets = Vec::with_capacity(renames.len());
+    for (path, name) in renames {
+        let from = PathBuf::from(path);
+        targets.push((from.clone(), from.with_file_name(check_name(name)?)));
+    }
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let sources: std::collections::HashSet<String> = targets.iter().map(|(from, _)| key(from)).collect();
+    let mut seen = std::collections::HashSet::new();
+    for (_, to) in &targets {
+        let name = to.file_name().unwrap_or_default().to_string_lossy();
+        if !seen.insert(key(to)) {
+            return Err(format!("„{name}“ käme mehrfach vor"));
+        }
+        // Free, or one of the entries being renamed (which moves out of the way).
+        if !sources.contains(&key(to)) && fs::symlink_metadata(to).is_ok() {
+            return Err(format!("„{name}“ existiert bereits"));
+        }
+    }
+
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let temp = |i: usize, from: &Path| from.with_file_name(format!(".mrfilesys-umbenennen-{stamp}-{i}"));
+    // Step 1: everything to a temporary name.
+    for (i, (from, _)) in targets.iter().enumerate() {
+        if let Err(e) = fs::rename(from, temp(i, from)) {
+            for (j, (from, _)) in targets.iter().enumerate().take(i) {
+                let _ = fs::rename(temp(j, from), from);
+            }
+            return Err(format!("„{}“: {e}", from.file_name().unwrap_or_default().to_string_lossy()));
+        }
+    }
+    // Step 2: to the new names.
+    for (i, (from, to)) in targets.iter().enumerate() {
+        if let Err(e) = fs::rename(temp(i, from), to) {
+            for (j, (from, to)) in targets.iter().enumerate() {
+                let _ = if j < i { fs::rename(to, from) } else { fs::rename(temp(j, from), from) };
+            }
+            return Err(format!("„{}“: {e}", to.file_name().unwrap_or_default().to_string_lossy()));
+        }
+    }
+    Ok(targets.iter().map(|(_, to)| to.to_string_lossy().into_owned()).collect())
+}
+
+#[tauri::command]
+pub async fn rename_many(renames: Vec<(String, String)>) -> Result<Vec<String>, String> {
+    blocking(move || rename_all(&renames)).await
 }
 
 /// `name`, or `stem (2).ext`, `stem (3).ext`, … – the first that does not exist in `dir`.
@@ -238,6 +324,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn renames_many_and_swaps_names() {
+        let dir = temp_dir("rename-many");
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        fs::write(dir.join("c.txt"), "c").unwrap();
+        let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let renamed = rename_all(&[(p("a.txt"), "b.txt".into()), (p("b.txt"), "a.txt".into())]).unwrap();
+        assert_eq!(renamed, [p("b.txt"), p("a.txt")]);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "b");
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "a");
+
+        // A name that exists (and is not renamed itself), twice the same name, invalid names: nothing happens.
+        assert!(rename_all(&[(p("a.txt"), "c.txt".into())]).unwrap_err().contains("existiert bereits"));
+        assert!(rename_all(&[(p("a.txt"), "x.txt".into()), (p("b.txt"), "X.txt".into())])
+            .unwrap_err()
+            .contains("mehrfach"));
+        assert!(rename_all(&[(p("a.txt"), "x?.txt".into())]).is_err());
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "b");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

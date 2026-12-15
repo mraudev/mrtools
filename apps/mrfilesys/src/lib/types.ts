@@ -97,9 +97,11 @@ export interface TransferDone {
   failures: { path: string; message: string }[];
   cancelled: boolean;
   elapsedMs: number;
+  /** Items that are new in the target: `[source, where it ended up]` (for undo). */
+  placed: [string, string][];
 }
 
-export type SortKey = "name" | "modified" | "type" | "size";
+export type SortKey = "name" | "modified" | "created" | "type" | "size";
 
 export interface SearchHit {
   name: string;
@@ -145,3 +147,25 @@ export interface IndexStatus {
   /** Kept current with the changes on the drives. */
   watching: boolean;
 }
+
+/** Files with the same content (see `duplicates.rs`). */
+export interface DuplicateGroup {
+  size: number;
+  paths: string[];
+}
+
+export interface DuplicateProgress {
+  files: number;
+  checked: number;
+  total: number;
+}
+
+/** Image size and play time (see `media.rs`), 0 if unknown. */
+export interface Media {
+  width: number;
+  height: number;
+  durationMs: number;
+}
+
+/** Columns of the list beyond name, date, type and size. */
+export type OptionalColumn = "created" | "attributes" | "dimensions" | "duration";

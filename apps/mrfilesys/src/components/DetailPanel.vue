@@ -4,13 +4,15 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { Calculator, ExternalLink, FolderSearch, Info, LoaderCircle, Files } from "@lucide/vue";
 import EntryIcon from "./EntryIcon.vue";
 import GitInfo from "./GitInfo.vue";
+import TextPreview from "./TextPreview.vue";
 import Tip from "@mrtools/ui/components/Tip";
 import { toastError } from "@mrtools/ui/lib/toast";
 import { api } from "@/lib/api";
 import { openEntry, openProperties, showInExplorer } from "@/lib/actions";
+import { inArchive } from "@/lib/archive";
 import { previewOf, typeLabel } from "@/lib/fileTypes";
 import { formatBytes, formatCount, formatDate } from "@/lib/format";
-import { baseName } from "@/lib/paths";
+import { baseName, parentPath } from "@/lib/paths";
 import { selectedEntries, state } from "@/lib/store";
 import type { Entry, Measure } from "@/lib/types";
 
@@ -32,7 +34,8 @@ const entry = computed<Entry | undefined>(() => {
   };
 });
 const isCurrentFolder = computed(() => entry.value?.path === state.path);
-const preview = computed(() => (entry.value ? previewOf(entry.value) : null));
+// Files inside ZIP archives are not on disk – no preview.
+const preview = computed(() => (entry.value && !inArchive(parentPath(entry.value.path)) ? previewOf(entry.value) : null));
 const src = computed(() => (entry.value && preview.value !== "text" ? convertFileSrc(entry.value.path) : ""));
 const selectionSize = computed(() => selectedEntries.value.reduce((sum, e) => sum + e.size, 0));
 
@@ -117,11 +120,8 @@ async function computeSize() {
           <EntryIcon :entry="entry" size="large" class="size-14" :stroke-width="1.25" />
           <audio :src="src" controls class="w-full" />
         </div>
-        <pre
-          v-else-if="text !== null"
-          class="max-h-80 w-full overflow-auto rounded-md border border-border bg-card p-2 font-mono text-[11px] leading-4 whitespace-pre select-text"
-          >{{ text.slice(0, 20_000) }}</pre
-        >
+        <iframe v-else-if="preview === 'pdf'" :src="src" title="PDF-Vorschau" class="h-96 w-full rounded border border-border bg-white" />
+        <TextPreview v-else-if="text !== null" :name="entry.name" :text="text" />
         <LoaderCircle v-else-if="textLoading" class="size-5 animate-spin text-muted-foreground" />
         <EntryIcon v-else :entry="entry" size="large" class="size-16" :stroke-width="1.25" />
       </div>
@@ -170,7 +170,7 @@ async function computeSize() {
           <dd class="font-mono text-[11px] select-text">{{ entry.path }}</dd>
         </dl>
 
-        <div v-if="entry.isDir" class="rounded-lg border border-border p-2.5 text-xs">
+        <div v-if="entry.isDir && !inArchive(entry.path)" class="rounded-lg border border-border p-2.5 text-xs">
           <template v-if="size">
             <p class="font-semibold tabular-nums">{{ formatBytes(size.size) }}</p>
             <p class="text-muted-foreground tabular-nums">

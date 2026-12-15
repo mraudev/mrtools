@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { toastError } from "@mrtools/ui/lib/toast";
 import { api } from "./api";
 import { settings, state } from "./store";
+import { parseQuery } from "./searchFilter";
 import type { ContentEvent, IndexStatus, SearchHit } from "./types";
 
 /** Hits shown at most – the total is still counted. */
@@ -26,6 +27,8 @@ export const search = reactive({
   /** Hits are from an older reading of the folder; a fresh one runs in the background. */
   refreshing: false,
   status: { entries: 0, builtAt: 0, building: false, scanned: 0, watching: false } as IndexStatus,
+  /** Filters in the query that could not be read, e.g. `größe:viel`. */
+  invalid: [] as string[],
 });
 
 /** Without a folder (the drive overview) the search box only filters the list. */
@@ -47,13 +50,21 @@ async function run() {
     return;
   }
   if (search.content) return runContent(query, mine);
+  const { text, filter, invalid } = parseQuery(query);
+  search.invalid = invalid;
+  if (!text && !filter) {
+    search.hits = [];
+    search.total = 0;
+    search.loading = false;
+    return;
+  }
   const within = search.everywhere ? null : state.path;
   const reread = within !== null && fresh;
   fresh = false;
   search.loading = true;
   search.reading = reread;
   try {
-    const results = await api.search(query, LIMIT, within, reread);
+    const results = await api.search(text, LIMIT, within, reread, filter);
     if (mine !== token) return;
     search.hits = results.hits;
     search.total = results.total;

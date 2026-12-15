@@ -2,6 +2,7 @@ import { reactive, watch } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { baseName, normalizePath } from "./paths";
+import { panes, switchPane } from "./panes";
 import { navigate, settings, state } from "./store";
 
 /** A folder tab. The active tab's folder, history and selection live in `state` while it is shown. */
@@ -21,7 +22,9 @@ export const tabs = reactive({ list: [] as Tab[], active: 0 });
 
 const activeIndex = () => tabs.list.findIndex((t) => t.id === tabs.active);
 
-export const tabPath = (tab: Tab) => (tab.id === tabs.active ? state.path : tab.path);
+/** With two panes, tabs belong to the left one – also while the right one is active. */
+const leftPath = () => (panes.active === "right" && panes.other ? panes.other.path : state.path);
+export const tabPath = (tab: Tab) => (tab.id === tabs.active ? leftPath() : tab.path);
 export const tabTitle = (tab: Tab) => (tabPath(tab) ? baseName(tabPath(tab)) : "Dieser PC");
 
 /** Shows the folder of `tab` – a folder that is gone falls back to "Dieser PC". */
@@ -39,6 +42,7 @@ export async function activateTab(id: number) {
   const tab = tabs.list.find((t) => t.id === id);
   const current = tabs.list[activeIndex()];
   if (!tab || tab === current) return;
+  if (panes.active === "right") switchPane();
   if (current) {
     Object.assign(current, {
       path: state.path,

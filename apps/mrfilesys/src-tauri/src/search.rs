@@ -7,7 +7,7 @@
 use crate::watch::{self, Change};
 use memchr::memmem;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
@@ -489,6 +489,15 @@ pub(crate) fn wildcard(pattern: &[char], name: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
+/// One term against a name (in lower case) with its path – for entries outside the index.
+fn term_matches(term: &Term, lower_name: &str, path: &Path) -> bool {
+    match term {
+        Term::Text(t) => lower_name.contains(t.as_str()),
+        Term::Pattern(p) => wildcard(p, lower_name),
+        Term::Path(t) => path.to_string_lossy().to_lowercase().contains(t.as_str()),
+    }
+}
+
 fn matches(index: &Index, id: usize, terms: &[Term]) -> bool {
     let name = index.lower_name(id);
     terms.iter().all(|term| match term {
@@ -553,6 +562,166 @@ fn find_in(index: &Index, query: &str, folder: Option<u32>) -> Vec<u32> {
         (rank, name.len(), id)
     });
     ids
+}
+
+// ---------------------------------------------------------------------------
+// Filters: size, date and type
+
+/// Limits beyond the name – from `größe:`, `geändert:` and `typ:` in the search box, which the window
+/// parses (it knows the local time for "heute").
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Filter {
+    min_size: Option<u64>,
+    max_size: Option<u64>,
+    /// ms since 1970.
+    after: Option<u64>,
+    before: Option<u64>,
+    /// true: only folders, false: only files.
+    dirs: Option<bool>,
+    /// Lower case, without the dot.
+    extensions: Option<Vec<String>>,
+}
+
+impl Filter {
+    fn has_size(&self) -> bool {
+        self.min_size.is_some() || self.max_size.is_some()
+    }
+
+    /// Size or date are needed, which the index does not have.
+    fn needs_meta(&self) -> bool {
+        self.has_size() || self.after.is_some() || self.before.is_some()
+    }
+
+    fn by_name(&self, lower_name: &str, is_dir: bool) -> bool {
+        if self.dirs.is_some_and(|dirs| dirs != is_dir) {
+            return false;
+        }
+        self.extensions.as_ref().is_none_or(|exts| {
+            !is_dir && lower_name.rsplit_once('.').is_some_and(|(_, ext)| exts.iter().any(|e| e == ext))
+        })
+    }
+
+    /// Sizes count for files only – a folder never matches a size.
+    fn by_meta(&self, size: u64, modified: u64, is_dir: bool) -> bool {
+        !(is_dir && self.has_size())
+            && self.min_size.is_none_or(|min| size >= min)
+            && self.max_size.is_none_or(|max| size <= max)
+            && self.after.is_none_or(|after| modified >= after)
+            && self.before.is_none_or(|before| modified < before)
+    }
+}
+
+/// An entry with size and date.
+struct Found {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    size: u64,
+    modified: u64,
+}
+
+fn millis(meta: &fs::Metadata) -> u64 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Up to this many candidates are looked up one by one; with more, reading the folders (which list
+/// size and date for free) is faster.
+const LOOKUP_LIMIT: usize = 50_000;
+
+/// Ids below `folder` matching the name part of the query and the type filter.
+fn candidates(index: &Index, query: &str, folder: Option<u32>, filter: &Filter) -> Vec<u32> {
+    let by_name = |id: usize| filter.by_name(index.lower_name(id), index.is_dir[id]);
+    if parse(query).is_empty() {
+        return (0..index.len())
+            .into_par_iter()
+            .filter(|&id| !index.removed[id] && folder.is_none_or(|f| index.is_below(id, f)) && by_name(id))
+            .map(|id| id as u32)
+            .collect();
+    }
+    find_in(index, query, folder).into_iter().filter(|&id| by_name(id as usize)).collect()
+}
+
+/// Counts up with each filtered search; reading the folders stops when a newer one starts.
+static FILTER_RUN: AtomicU64 = AtomicU64::new(0);
+
+fn walk_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("filter-{i}")).build().unwrap())
+}
+
+struct Walk<'a> {
+    terms: &'a [Term],
+    filter: &'a Filter,
+    run: u64,
+    found: Mutex<Vec<Found>>,
+}
+
+impl Walk<'_> {
+    fn visit<'s>(&'s self, scope: &rayon::Scope<'s>, dir: PathBuf) {
+        let Ok(entries) = fs::read_dir(&dir) else { return };
+        for entry in entries.flatten() {
+            if FILTER_RUN.load(Ordering::Relaxed) != self.run {
+                return;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_lowercase();
+            let is_dir = meta.is_dir();
+            let path = entry.path();
+            if self.filter.by_name(&lower, is_dir)
+                && self.filter.by_meta(meta.len(), millis(&meta), is_dir)
+                && self.terms.iter().all(|t| term_matches(t, &lower, &path))
+            {
+                let (size, modified) = (if is_dir { 0 } else { meta.len() }, millis(&meta));
+                self.found.lock().unwrap().push(Found { path: path.clone(), name, is_dir, size, modified });
+            }
+            if is_dir && !meta.file_type().is_symlink() && !skipped(&lower) {
+                scope.spawn(move |scope| self.visit(scope, path));
+            }
+        }
+    }
+}
+
+/// Everything below `roots` matching the query and the filter, read from the folders themselves.
+fn walk_filtered(roots: &[String], query: &str, filter: &Filter, run: u64) -> Vec<Found> {
+    let terms = parse(query);
+    let walk = Walk { terms: &terms, filter, run, found: Mutex::default() };
+    walk_pool().scope(|scope| {
+        for root in roots {
+            let walk = &walk;
+            scope.spawn(move |scope| walk.visit(scope, PathBuf::from(root)));
+        }
+    });
+    walk.found.into_inner().unwrap()
+}
+
+/// Entries for `ids` with size and date that pass the filter (gone ones are left out).
+fn looked_up(index: &Index, ids: &[u32], filter: &Filter) -> Vec<Found> {
+    ids.par_iter()
+        .filter_map(|&id| {
+            let path = index.path(id as usize);
+            let meta = fs::metadata(&path).or_else(|_| fs::symlink_metadata(&path)).ok()?;
+            let (is_dir, modified) = (meta.is_dir(), millis(&meta));
+            let size = if is_dir { 0 } else { meta.len() };
+            filter.by_meta(size, modified, is_dir).then(|| Found {
+                path,
+                name: index.name(id as usize).to_owned(),
+                is_dir,
+                size,
+                modified,
+            })
+        })
+        .collect()
+}
+
+/// Largest first with a size filter, newest first with a date filter.
+fn sort_found(found: &mut [Found], filter: &Filter) {
+    if filter.has_size() {
+        found.par_sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    } else {
+        found.par_sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+    }
 }
 
 /// Lower case, `C:\` keeps its backslash, `C:\Users\` loses it.
@@ -836,10 +1005,14 @@ pub async fn search(
     limit: usize,
     within: Option<String>,
     fresh: bool,
+    filter: Option<Filter>,
 ) -> Result<Results, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let search = app.state::<Search>();
         let started = Instant::now();
+        if let Some(filter) = filter {
+            return filtered_search(&app, &query, limit, within, fresh, &filter, started);
+        }
         let from_drives = {
             let guard = search.index.read().unwrap();
             guard.as_ref().and_then(|index| {
@@ -887,6 +1060,82 @@ pub async fn search(
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// A search with size, date or type filter: candidates from the index by name and type, then size and
+/// date looked up – or, for very many candidates, read from the folders directly.
+fn filtered_search(
+    app: &AppHandle,
+    query: &str,
+    limit: usize,
+    within: Option<String>,
+    fresh: bool,
+    filter: &Filter,
+    started: Instant,
+) -> Results {
+    let search = app.state::<Search>();
+    let run = FILTER_RUN.fetch_add(1, Ordering::Relaxed) + 1;
+    let roots = match &within {
+        Some(dir) => vec![dir.clone()],
+        None => crate::drives::fixed_roots(),
+    };
+    // Only a type filter: the index answers, size and date are looked up for the hits shown only.
+    // With size or date, every candidate is looked up – or the folders are read when there are many.
+    let from_index = |index: &Index, ids: Vec<u32>| -> Option<(Vec<Found>, usize)> {
+        if !filter.needs_meta() {
+            let found = looked_up(index, &ids[..ids.len().min(limit)], filter);
+            return Some((found, ids.len()));
+        }
+        (ids.len() <= LOOKUP_LIMIT).then(|| {
+            let found = looked_up(index, &ids, filter);
+            let total = found.len();
+            (found, total)
+        })
+    };
+    let mut refreshing = false;
+    let in_drives = {
+        let guard = search.index.read().unwrap();
+        guard.as_ref().and_then(|index| {
+            let folder = match &within {
+                None => None,
+                Some(dir) => Some(index.resolve(dir)?),
+            };
+            Some(from_index(index, candidates(index, query, folder, filter)))
+        })
+    };
+    let in_index = match (in_drives, &within) {
+        (Some(result), _) => result,
+        (None, None) => None,
+        (None, Some(dir)) => {
+            let read_app = app.clone();
+            let (index, folder, still_reading) = folder_search(&search.folders, dir, fresh, move || {
+                let _ = read_app.emit("folder-read", ());
+            });
+            refreshing = still_reading;
+            from_index(&index, candidates(&index, query, Some(folder), filter))
+        }
+    };
+    let (mut found, total) = in_index.unwrap_or_else(|| {
+        let found = walk_filtered(&roots, query, filter, run);
+        let total = found.len();
+        (found, total)
+    });
+    if filter.needs_meta() {
+        sort_found(&mut found, filter);
+    }
+    let total = total as u64;
+    let hits = found
+        .into_iter()
+        .take(limit)
+        .map(|f| Hit {
+            name: f.name,
+            path: f.path.to_string_lossy().into_owned(),
+            is_dir: f.is_dir,
+            size: f.size,
+            modified: f.modified,
+        })
+        .collect();
+    Results { total, hits, elapsed_ms: started.elapsed().as_millis() as u64, refreshing }
 }
 
 #[cfg(test)]
@@ -946,6 +1195,59 @@ mod tests {
         let index = sample();
         // "...sysREADME" would only exist across two neighbouring names.
         assert!(names(&index, "sysreadme").is_empty());
+    }
+
+    #[test]
+    fn filters_by_type_size_and_date() {
+        let pdfs = Filter { extensions: Some(vec!["pdf".into(), "md".into()]), ..Filter::default() };
+        assert!(pdfs.by_name("bericht.pdf", false));
+        assert!(!pdfs.by_name("bericht.pdf.txt", false));
+        assert!(!pdfs.by_name("ordner.pdf", true));
+        let folders = Filter { dirs: Some(true), ..Filter::default() };
+        assert!(folders.by_name("x", true) && !folders.by_name("x", false));
+
+        let big = Filter { min_size: Some(100), max_size: Some(200), ..Filter::default() };
+        assert!(big.by_meta(150, 0, false));
+        assert!(!big.by_meta(99, 0, false) && !big.by_meta(201, 0, false));
+        // Folders have no size of their own.
+        assert!(!big.by_meta(150, 0, true));
+        let recent = Filter { after: Some(1000), before: Some(2000), ..Filter::default() };
+        assert!(recent.by_meta(0, 1000, true) && !recent.by_meta(0, 2000, false) && !recent.by_meta(0, 999, false));
+    }
+
+    #[test]
+    fn finds_candidates_without_a_name() {
+        let index = sample();
+        let names = |query: &str, filter: &Filter| -> Vec<String> {
+            let mut names: Vec<String> =
+                candidates(&index, query, None, filter).iter().map(|&id| index.name(id as usize).to_owned()).collect();
+            names.sort();
+            names
+        };
+        let md = Filter { extensions: Some(vec!["md".into(), "pdf".into()]), ..Filter::default() };
+        assert_eq!(names("", &md), ["Bericht 2026.pdf", "README.md"]);
+        assert_eq!(names("read", &md), ["README.md"]);
+        let folders = Filter { dirs: Some(true), ..Filter::default() };
+        assert_eq!(names("", &folders), ["C:\\", "Projekte", "mrfilesys"]);
+    }
+
+    #[test]
+    fn walks_folders_for_size_filters() {
+        let dir = std::env::temp_dir().join(format!("mrfilesys-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("klein.txt"), "x").unwrap();
+        fs::write(dir.join("sub").join("gross.bin"), vec![0u8; 5000]).unwrap();
+        fs::write(dir.join("sub").join("mittel.txt"), vec![0u8; 3000]).unwrap();
+        let filter = Filter { min_size: Some(2000), ..Filter::default() };
+        let run = FILTER_RUN.load(Ordering::Relaxed);
+        let mut found = walk_filtered(&[dir.to_string_lossy().into_owned()], "", &filter, run);
+        sort_found(&mut found, &filter);
+        let names: Vec<&str> = found.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["gross.bin", "mittel.txt"]);
+        let found = walk_filtered(&[dir.to_string_lossy().into_owned()], "*.txt", &filter, run);
+        assert_eq!(found.len(), 1);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

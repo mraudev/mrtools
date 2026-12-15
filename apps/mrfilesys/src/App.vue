@@ -6,13 +6,15 @@ import CommandBar from "./components/CommandBar.vue";
 import ConflictDialog from "./components/ConflictDialog.vue";
 import DetailPanel from "./components/DetailPanel.vue";
 import DragOverlay from "./components/DragOverlay.vue";
-import FileList from "./components/FileList.vue";
 import PropertiesDialog from "./components/PropertiesDialog.vue";
+import RenameDialog from "./components/RenameDialog.vue";
+import DuplicatesDialog from "./components/DuplicatesDialog.vue";
+import Panes from "./components/Panes.vue";
+import CompareDialog from "./components/CompareDialog.vue";
 import SearchResults from "./components/SearchResults.vue";
 import SettingsDialog from "./components/SettingsDialog.vue";
 import Sidebar from "./components/Sidebar.vue";
 import StatusBar from "./components/StatusBar.vue";
-import ThisPC from "./components/ThisPC.vue";
 import TitleBar from "./components/TitleBar.vue";
 import Toolbar from "./components/Toolbar.vue";
 import Dialog from "@mrtools/ui/components/Dialog";
@@ -33,7 +35,10 @@ import { initDeletion } from "./lib/deletion";
 import { initExternalDrop } from "./lib/dnd";
 import { initGit } from "./lib/git";
 import { initTransfer } from "./lib/transfer";
-import { initSearch, refreshSearch, search, searchEverywhere, searching } from "./lib/search";
+import { initSearch, refreshSearch, rerunSearch, search, searchEverywhere, searching } from "./lib/search";
+import { onUndone, undo } from "./lib/undo";
+import { initPanes, panes, switchPane, toggleDualPane } from "./lib/panes";
+import { startTransfer } from "./lib/transfer";
 import { closeTab, cycleTab, initTabs, openTab, selectTab, tabs } from "./lib/tabs";
 import { baseName } from "./lib/paths";
 import { goBack, goForward, goUp, initStore, refresh, selectAll, selectedEntries, settings, state } from "./lib/store";
@@ -77,10 +82,16 @@ function onKeydown(event: KeyboardEvent) {
   if (ctrl && key === "w") return run(() => closeTab(tabs.active));
   if (ctrl && event.key === "Tab") return run(() => cycleTab(event.shiftKey ? -1 : 1));
   if (ctrl && /^[1-9]$/.test(event.key)) return run(() => selectTab(Number(event.key)));
+  if (ctrl && event.shiftKey && key === "d") return run(toggleDualPane);
   // While hits are shown the folder keys do nothing – the results handle their own.
-  if (typing || state.confirmDelete.length || state.properties.length || state.settingsOpen || searching()) return;
+  if (typing || state.confirmDelete.length || state.properties.length || state.bulkRename.length || state.duplicates || state.compare || state.settingsOpen || searching()) return;
 
   if (event.key === "Backspace") return run(goUp);
+  if (event.key === "Tab" && !ctrl && panes.other) return run(switchPane);
+  // Copy (F6) or move (Shift+F6) the selection into the other pane's folder.
+  if (event.key === "F6" && panes.other?.path && paths.length) {
+    return run(() => startTransfer(event.shiftKey ? "move" : "copy", paths, panes.other!.path));
+  }
   if (ctrl && event.shiftKey && key === "n") return run(() => createNew(true));
   if (ctrl && event.shiftKey && key === "c") return run(() => copyPaths(paths.length ? paths : [state.path].filter(Boolean)));
   if (ctrl && key === "c") return run(() => copyToClipboard(paths, false));
@@ -89,7 +100,8 @@ function onKeydown(event: KeyboardEvent) {
   if (ctrl && key === "a") return run(selectAll);
   if (ctrl && event.shiftKey && key === "t" && state.path) return run(() => openTerminal(state.path));
   if (event.key === "Delete") return run(() => deleteSelection(event.shiftKey));
-  if (event.key === "F2" && paths.length === 1) return run(() => startRename(paths[0]));
+  if (ctrl && key === "z") return run(undo);
+  if (event.key === "F2" && paths.length) return run(() => startRename(paths[0], paths));
   if (event.altKey && event.key === "Enter") return run(() => openProperties(paths.length ? paths : [state.path].filter(Boolean)));
 }
 
@@ -103,7 +115,12 @@ onMounted(() => {
   window.addEventListener("keydown", onKeydown);
   window.addEventListener("mouseup", onMouseup);
   initStore();
+  onUndone(() => {
+    refresh({ quiet: true });
+    rerunSearch();
+  });
   initTabs();
+  initPanes();
   initExternalDrop();
   initDeletion();
   initTransfer();
@@ -130,13 +147,10 @@ onUnmounted(() => {
         </div>
         <div class="flex min-w-0 flex-1 flex-col bg-background">
           <SearchResults v-if="searching()" />
-          <template v-else-if="state.path">
-            <CommandBar />
-            <div class="min-h-0 flex-1">
-              <FileList />
-            </div>
+          <template v-else>
+            <CommandBar v-if="state.path || panes.other" />
+            <Panes />
           </template>
-          <ThisPC v-else />
         </div>
         <div v-if="settings.showDetails" class="w-80 shrink-0 border-l border-border">
           <DetailPanel />
@@ -166,6 +180,9 @@ onUnmounted(() => {
     </Dialog>
     <ConflictDialog />
     <PropertiesDialog />
+    <RenameDialog />
+    <DuplicatesDialog />
+    <CompareDialog />
     <SettingsDialog />
     <DragOverlay />
     <Toaster />

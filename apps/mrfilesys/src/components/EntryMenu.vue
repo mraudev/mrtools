@@ -11,6 +11,8 @@ import {
 } from "reka-ui";
 import {
   AppWindow,
+  FileArchive,
+  PackageOpen,
   ChevronRight,
   ClipboardCopy,
   ClipboardPaste,
@@ -45,7 +47,9 @@ import {
   openProperties,
   startRename,
 } from "@/lib/actions";
+import { archiveRoot, compressPaths, extractPaths, inArchive, isZip } from "@/lib/archive";
 import { openTab } from "@/lib/tabs";
+import { parentPath } from "@/lib/paths";
 import { isFavorite, refresh, selectedEntries, state, toggleFavorite } from "@/lib/store";
 
 /** `onEntry`: opened on a (selected) entry, otherwise on the empty folder background. */
@@ -54,6 +58,12 @@ const props = defineProps<{ onEntry: boolean }>();
 const entries = computed(() => (props.onEntry ? selectedEntries.value : []));
 const paths = computed(() => entries.value.map((e) => e.path));
 const single = computed(() => (entries.value.length === 1 ? entries.value[0] : undefined));
+const inside = computed(() => inArchive(state.path));
+/** Unpacked next to the archive, or – for ZIP files – in the current folder. */
+const extractTarget = computed(() => {
+  if (inside.value) return parentPath(archiveRoot(state.path));
+  return entries.value.every((e) => !e.isDir && isZip(e.path)) ? state.path : "";
+});
 </script>
 
 <template>
@@ -95,14 +105,21 @@ const single = computed(() => (entries.value.length === 1 ? entries.value[0] : u
           <span class="kbd ml-auto">Strg+Umschalt+C</span>
         </ContextMenuItem>
         <ContextMenuSeparator class="menu-separator" />
-        <ContextMenuItem v-if="single" class="menu-item" @select="startRename(single.path)">
-          <Pencil />Umbenennen<span class="kbd ml-auto">F2</span>
+        <ContextMenuItem class="menu-item" @select="startRename(paths[0], paths)">
+          <Pencil />{{ single ? "Umbenennen" : "Umbenennen …" }}<span class="kbd ml-auto">F2</span>
         </ContextMenuItem>
         <ContextMenuItem class="menu-item" @select="deletePaths(paths)">
           <Trash />In den Papierkorb<span class="kbd ml-auto">Entf</span>
         </ContextMenuItem>
         <ContextMenuItem class="menu-item text-red-500 [&_svg]:!text-red-500" @select="deletePaths(paths, true)">
           <X />Endgültig löschen …<span class="kbd ml-auto">Umschalt+Entf</span>
+        </ContextMenuItem>
+        <ContextMenuSeparator class="menu-separator" />
+        <ContextMenuItem v-if="extractTarget" class="menu-item" @select="extractPaths(paths, extractTarget)">
+          <PackageOpen />{{ inside ? "Neben das Archiv entpacken" : "Entpacken" }}
+        </ContextMenuItem>
+        <ContextMenuItem v-if="!inside" class="menu-item" @select="compressPaths(paths)">
+          <FileArchive />Als ZIP packen
         </ContextMenuItem>
         <ContextMenuSeparator class="menu-separator" />
         <ContextMenuItem class="menu-item" @select="openProperties(paths)">
